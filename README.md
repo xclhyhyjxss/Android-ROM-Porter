@@ -4,7 +4,7 @@
 
 Compare a target factory image set with a donor Android OTA payload. Produce local, slot-specific research archives for one pinned device pair. No flashing, device access, network calls at runtime or firmware distribution.
 
-> **Do not flash these outputs.** Boot on physical hardware has not been demonstrated. An unresolved RealityTap service dependency may prevent startup. The stock boot chain and the new test key do not establish OEM trust. Back up full device storage, the baseband, device-specific NV and calibration partitions, and personal files to independent storage. Verify a recovery plan. Switching slots cannot restore the shared super partition.
+> **Do not flash these outputs.**  An unresolved RealityTap service dependency may prevent startup. The stock boot chain and the new test key do not establish OEM trust. Back up full device storage, the baseband, device-specific NV and calibration partitions, and personal files to independent storage. Verify a recovery plan. Switching slots cannot restore the shared super partition.
 
 ## Supported inputs
 
