@@ -1,165 +1,386 @@
-"""Synthetic safety and interface tests. No phone or firmware needed."""
+"""Offline tests. No ROM binaries, download, fastboot process or device required."""
 
+import hashlib
 import json
-import shutil
-import struct
-import subprocess
 import sys
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-import porter as p
+import flash_package as flash
+import porter
 import release_source
 
+sys.path.insert(0, str(porter.APP / "worker"))
+import exports
+import inspect_rom as rom
+import super_lp
 
-class Safety(unittest.TestCase):
+
+class Workspace(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.args = [self.root] * 4 + ["ab"]
-        self.payload = self.root / "payload.bin"
-        self.payload.write_bytes(struct.pack(">4sQQI", b"CrAU", 2, 4, 0) + b"demo")
-        self.image = self.root / "super.img"
-        self.image.write_bytes(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, 4096, 1, 1, 0))
-
-    def test_reject_unknown(self):
-        report = p.analyze(*self.args)
-        self.assertFalse(report["can_build"])
-        self.assertFalse(report["device_ready"])
-        self.assertNotIn(str(self.root), json.dumps(report))
-        self.assertEqual(
-            {"Target", "Donor", "Boot set", "Tools"}
-            - {c[1] for c in report["checks"] if c[0] == "block"},
-            set(),
-        )
-
-    def test_no_acknowledgements_or_incomplete(self):
-        with patch.object(p, "analyze") as a:
-            for flags in (
-                {},
-                {k: k != "radio_backup" for k in p.CONSENT},
-                {k: "yes" for k in p.CONSENT},
-            ):
-                with self.assertRaisesRegex(ValueError, "five"):
-                    p.build(*self.args, False, flags)
-            a.assert_not_called()
-
-    def test_unsupported_cannot_reach_builder(self):
-        with patch.object(p, "_compile") as c:
-            with self.assertRaisesRegex(ValueError, "blocked"):
-                p.build(*self.args, False, dict.fromkeys(p.CONSENT, True))
-            c.assert_not_called()
-
-    def test_preflight_change_between_scan_and_compile(self):
-        dest = self.root / "stage"
-        dest.mkdir()
-        digest = p.sha(self.payload)
-        self.payload.write_bytes(b"changed")
-        with self.assertRaisesRegex(ValueError, "Changed"):
-            p.stage({"payload.bin": self.payload}, {"payload.bin": digest}, dest)
-
-    def test_truncated_payload(self):
-        self.payload.write_bytes(self.payload.read_bytes()[:24])
-        with self.assertRaises(ValueError):
-            p.analyze(*self.args)
-
-    def test_bad_sparse_header(self):
-        self.image.write_bytes(b"0" * 28)
-        with self.assertRaises(ValueError):
-            p.analyze(*self.args)
-
-    def test_multiple_inputs(self):
-        (self.root / "images").mkdir()
-        shutil.copyfile(self.image, self.root / "images/super.img")
-        with self.assertRaisesRegex(ValueError, "one folder"):
-            p.locate(self.root, "super.img")
-
-    def test_slots(self):
-        with self.assertRaises(ValueError):
-            p.analyze(*self.args[:-1], "auto")
-
-    def test_capacity(self):
-        profile = p.PROFILE
-        end, used = p.estimate(profile["result"], profile["source_lp"])
-        self.assertEqual(end, 12135170048 + 77824)
-        self.assertLess(used, 13411287040)
-
-    def test_source_bundle(self):
-        out = self.root / "release.zip"
-        digest = release_source.package(p.APP, out)
-        self.assertEqual(digest, p.sha(out))
-        with zipfile.ZipFile(out) as z:
-            self.assertEqual(len(z.infolist()), len(release_source.SOURCES))
-            self.assertFalse(
-                any(x.endswith((".img", ".bin", ".dll", ".exe", ".pem")) for x in z.namelist())
-            )
-        with self.assertRaises(FileExistsError):
-            release_source.package(p.APP, out)
-
-    def test_experimental_archive(self):
-        reports = self.root / "06_reports"
-        reports.mkdir()
-        (reports / "pudding_lp.json").write_text("{}")
-        signed = self.root / "07_build/signed"
-        signed.mkdir(parents=True)
-        for n in ("vbmeta.img", "vbmeta_system.img", "init_boot.img", "key.pem"):
-            (signed / n).write_bytes(n.encode())
-        for slot in ("a", "b"):
-            d = self.root / ("port_" + slot)
+        self.tmp = tempfile.TemporaryDirectory(dir=porter.APP.parent)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.folders = [
+            self.root / name for name in ("target-firmware", "donor-firmware", "tools", "out")
+        ]
+        for d in self.folders:
             d.mkdir()
-            (d / "super.img").write_bytes(slot.encode() * 1024)
-            archive = self.root / (slot + ".zip")
-            source = (
-                "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
-                "from build import archive; archive(sys.argv[2],Path(sys.argv[3]),Path.cwd(),sys.argv[2]=='b')"
-            )
-            subprocess.run(
-                [sys.executable, "-B", "-c", source, str(p.APP / "worker"), slot, str(archive)],
-                cwd=self.root,
-                check=True,
-            )
-            with zipfile.ZipFile(archive) as z:
-                self.assertEqual(
-                    set(z.namelist()),
-                    {"port/vbmeta.img", "port/vbmeta_system.img", f"port_{slot}/super.img"},
-                )
-                self.assertEqual(z.read(f"port_{slot}/super.img"), slot.encode() * 1024)
 
-    def test_backup_dialog(self):
-        import ui
+    def write(self, path, data):
+        p = self.root / path
+        p.parent.mkdir(exist_ok=True, parents=True)
+        p.write_text(data, encoding="utf8")
+        return p
 
-        root = ui.tk.Tk()
+    def config(self, slots="a", mode="lite", custom=""):
+        return porter.settings(*self.folders, slots, [mode], custom, False)
+
+
+class Metadata(Workspace):
+    def trees(self):
+        self.write(
+            "system/build.prop",
+            "ro.build.version.release=13\nro.build.version.sdk=33\nro.product.cpu.abilist=arm64-v8a,armeabi-v7a\nro.product.device=arbitrary_board\n",
+        )
+        self.write("product/etc/build.prop", "ro.product.product.model=Device XYZ\n")
+        self.write(
+            "vendor/build.prop", "ro.vendor.build.version.sdk=32\nro.board.platform=board_xyz\n"
+        )
+        self.write(
+            "vendor/etc/vintf/manifest_board_xyz.xml",
+            '<manifest target-level="7"><hal><name>example.hw</name></hal></manifest>',
+        )
+        return rom.metadata(self.root, {"system": "ext4"}, self.root / "no-boot")
+
+    def test_probe(self):
+        a = self.trees()
+        self.assertEqual(
+            [a[k] for k in ("device", "model", "release", "sdk", "vendor_sdk")],
+            ["arbitrary_board", "Device XYZ", "13", "33", "32"],
+        )
+        self.assertEqual(a["levels"], ["7"])
+        self.assertEqual(a["hals"], ["example.hw"])
+
+    def test_compatibility(self):
+        a = self.trees()
+        for updates, expected in [
+            ({}, set()),
+            ({"sdk": "34"}, {"Android"}),
+            ({"sdk": ""}, {"Donor", "Android"}),
+            ({"abi": "x86_64"}, {"CPU ABI"}),
+            ({"release": "14"}, {"Release"}),
+            ({"release": "13.1"}, set()),
+            ({"sdk": "0"}, {"Donor", "Android"}),
+        ]:
+            with self.subTest(**updates):
+                checks = []
+                rom.compatibility(a, {**a, **updates}, lambda *args: checks.append(args))
+                self.assertEqual({c[1] for c in checks if c[0] == "block"}, expected)
+                self.assertIn(("warn", "Target HW"), [c[:2] for c in checks])
+
+    def test_abi_uses_board(self):
+        a = self.trees()
+        checks = []
+        rom.compatibility(
+            dict(a, hardware_abi="armeabi-v7a"), a, lambda *row: checks.append(row[:2])
+        )
+        self.assertIn(("block", "CPU ABI"), checks)
+
+    def test_matrix(self):
+        self.write(
+            "system/etc/vintf/compatibility_matrix.7.xml",
+            '<compatibility-matrix type="framework" level="7"><hal><name>x</name></hal><hal optional="true"><name>y</name></hal><kernel version="5.10.1"/></compatibility-matrix>',
+        )
+        self.assertEqual(rom.aidl_summary(self.root, ["7"]), (["7"], ["x"], ["5.10.1"]))
+        self.assertEqual(rom.aidl_summary(self.root, ["8"]), (["7"], [], []))
+
+    def test_service_contexts(self):
+        self.write(
+            "etc/selinux/plat_service_contexts",
+            "# heading\n\nserviceA u:object_r:some_service:s0\n",
+        )
+        self.assertEqual(rom.services(self.root), {"serviceA"})
+
+    def test_properties_both_sides(self):
+        for path in ("target-firmware/build.prop", "donor-firmware/system/system/build.prop"):
+            self.write(
+                path,
+                "ro.build.version.sdk=32\nro.build.version.release=12\nro.product.cpu.abi=x86\n",
+            )
+        with patch.multiple(
+            rom, ROOT=self.root, REPORT=self.root / "report", STOCK=self.root / "stock"
+        ):
+            rom.prepare(self.config())
+            r = rom.evaluate(self.config())
+            self.assertEqual(r["inputs"]["donor"]["release"], "12")
+            self.assertEqual(r["inputs"]["target"]["sdk"], "32")
+            self.assertFalse(r["can_build"])
+            self.assertIn("Images", [k for level, k, *_ in r["checks"] if level == "block"])
+
+    def test_ambiguous_directory(self):
+        for d in ("a", "b"):
+            self.write(d + "/images/super.img", "placeholder")
+        with self.assertRaises(ValueError):
+            rom.location(self.root)
+
+
+class Layout(Workspace):
+    def test_reject_unsafe_partition(self):
+        for names in [
+            ("system_a", "system_b"),
+            ("system_a-cow",),
+            ("efs_b",),
+            ("userdata_a",),
+            ("nvram_b",),
+            ("super_a",),
+            ("modemst2_a",),
+        ]:
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                rom.read_layout({"partitions": {n: {"size": 1} for n in names}})
+
+    def test_group_by_slot(self):
+        layout = dict(
+            first_sector=8,
+            alignment=4096,
+            bytes=16384,
+            groups=[dict(name="A", max_bytes=8192), dict(name="B", max_bytes=4096)],
+            partitions={
+                "system_a": dict(size=4096, group="A"),
+                "system_b": dict(size=0, group="B"),
+            },
+        )
+        self.assertTrue(rom.capacity(layout, {"system": 8192}, "a")[0])
+        self.assertFalse(rom.capacity(layout, {"system": 8192}, "b")[0])
+        self.assertFalse(rom.capacity(layout, {"system": 16384})[0])
+
+    def test_malformed_raw_super(self):
+        p = self.root / "super.img"
+        p.write_bytes(bytes(4 * 4096))
+        with self.assertRaises(ValueError):
+            super_lp.parts(p)
+
+    def test_zip_reader(self):
+        r = exports.archive(self.root / "small.zip", {"one": b"one"}, True)
+        self.assertEqual(r["members"]["one"], hashlib.sha256(b"one").hexdigest())
+
+    def test_unknown_custom_image(self):
+        with self.assertRaises(ValueError):
+            exports.bundle("custom", "b", None, dict(options=["system"], custom=["invalid"]))
+
+
+class SessionTests(Workspace):
+    def test_inputs(self):
+        for values in [
+            ("a", "invalid", ""),
+            ("c", "full", ""),
+            ("a", "custom", "../x"),
+            ("a", "custom", "boot,boot"),
+        ]:
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                self.config(*values)
+        self.assertEqual(self.config("ab", "custom", "boot， system")["custom"], ["boot", "system"])
+        self.folders[3] = self.folders[0]
+        with self.assertRaises(ValueError):
+            self.config()
+
+    def test_consent(self):
+        session = porter.Session(self.config())
+        for k in porter.CONSENT:
+            ack = dict.fromkeys(porter.CONSENT, True)
+            ack[k] = 1
+            with self.assertRaisesRegex(ValueError, "Five"):
+                session.build(ack)
+        with self.assertRaisesRegex(ValueError, "Analyze first"):
+            session.build(dict.fromkeys(porter.CONSENT, True))
+
+    def test_tamper_cleanup(self):
+        s = porter.Session(self.config())
+        s.folder = tempfile.TemporaryDirectory(dir=self.folders[-1])
+        s.work = Path(s.folder.name)
+        s.report = {"can_build": True}
+        s.seal = ("unmatched", "hash")
+        for n in ("request.json", "review.json"):
+            (s.work / n).write_text("{}")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            s._compile()
+        self.assertFalse(s.work.exists())
+
+    def test_missing_tool(self):
+        with self.assertRaises(ValueError):
+            porter.verify_tools(self.folders[2])
+
+    def test_windows_cleanup_retry(self):
+        session = porter.Session(self.config())
+        folder = session.folder = Mock()
+        locked = PermissionError("busy")
+        locked.winerror = 32
+        folder.cleanup.side_effect = [locked, None]
+        with patch.object(porter.time, "sleep") as pause:
+            session.close()
+            pause.assert_called_once()
+        self.assertEqual(folder.cleanup.call_count, 2)
+        self.assertIsNone(session.folder)
+
+    def test_source_is_reproducible(self):
+        self.assertEqual(
+            release_source.package(porter.APP, self.root / "a.zip"),
+            release_source.package(porter.APP, self.root / "b.zip"),
+        )
+        with self.assertRaises(FileExistsError):
+            release_source.package(porter.APP, self.root / "b.zip")
+
+
+class Installer(Workspace):
+    def setUp(self):
+        super().setUp()
+        self.plan = {
+            "format": "rom-porter/2",
+            "product": "model42",
+            "slot": "b",
+            "super_bytes": 1024,
+            "anti": 2,
+            "base": "stock",
+            "virtual_ab": True,
+            "partitions": dict.fromkeys(flash.REQUIRED, 4),
+            "files": {},
+        }
+        self.states = {
+            "product": "model42",
+            "current-slot": "b",
+            "unlocked": "yes",
+            "is-userspace": "no",
+            "snapshot-update-status": "none",
+            "partition-size:super": "0x400",
+            "anti": "2",
+        }
+        for name in flash.REQUIRED:
+            self.states["has-slot:" + name] = "yes"
+            self.states["partition-size:" + name + "_b"] = "4"
+            path = "images/" + name + ".img"
+            self.write(path, "demo")
+            self.plan["files"][path] = hashlib.sha256(b"demo").hexdigest()
+        self.write("manifest.json", json.dumps(self.plan))
+
+    def test_readback(self):
+        self.assertEqual(flash.validate(self.root), self.plan)
+        self.write("images/super.img", "oops")
+        with self.assertRaisesRegex(ValueError, "Hash"):
+            flash.validate(self.root)
+
+    def test_device_checks(self):
+        self.assertEqual(
+            flash.preflight(self.plan, self.states.get),
+            [
+                ("boot", "boot_b"),
+                ("super", "super"),
+                ("vbmeta_system", "vbmeta_system_b"),
+                ("vbmeta", "vbmeta_b"),
+            ],
+        )
+        for key, value in [
+            ("product", "other"),
+            ("unlocked", "no"),
+            ("current-slot", "a"),
+            ("is-userspace", "yes"),
+            ("snapshot-update-status", "merging"),
+            ("partition-size:super", "2048"),
+            ("anti", "1"),
+            ("partition-size:boot_b", "3"),
+            ("has-slot:boot", "no"),
+        ]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                flash.preflight(self.plan, {**self.states, key: value}.get)
+
+    def test_no_device_by_default(self):
+        with (
+            patch.object(sys, "argv", ["flash_package.py"]),
+            patch.object(flash, "validate", return_value=self.plan),
+            patch.object(flash.subprocess, "run") as cmd,
+        ):
+            flash.main()
+            cmd.assert_not_called()
+
+    def test_reject_extra_writes(self):
+        self.plan["partitions"]["persist"] = 4
+        self.write("manifest.json", json.dumps(self.plan))
+        with self.assertRaisesRegex(ValueError, "Unexpected partition"):
+            flash.validate(self.root)
+
+    def test_invalid_paths(self):
+        self.plan["files"]["../outside"] = hashlib.sha256(b"demo").hexdigest()
+        self.write("manifest.json", json.dumps(self.plan))
+        with self.assertRaisesRegex(ValueError, "Invalid file name"):
+            flash.validate(self.root)
+
+    def test_abort_when_files_change(self):
+        with (
+            patch.object(sys, "argv", ["flash_package.py", "--apply", "--serial", "simulated"]),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(flash, "validate", side_effect=[self.plan, dict(self.plan, slot="a")]),
+            patch.object(flash, "preflight", return_value=[("boot", "boot_b")]),
+            patch("builtins.input", return_value="WRITE model42 B BACKUPS VERIFIED"),
+            patch.object(flash.subprocess, "run") as cmd,
+        ):
+            with self.assertRaisesRegex(ValueError, "Package changed"):
+                flash.main()
+            cmd.assert_not_called()
+
+    def test_abort_when_slot_changes(self):
+        with (
+            patch.object(sys, "argv", ["flash_package.py", "--apply", "--serial", "simulated"]),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(flash, "validate", return_value=self.plan),
+            patch.object(
+                flash, "preflight", side_effect=[[("boot", "boot_b")], [("boot", "boot_a")]]
+            ),
+            patch("builtins.input", return_value="WRITE model42 B BACKUPS VERIFIED"),
+            patch.object(flash.subprocess, "run") as cmd,
+        ):
+            with self.assertRaisesRegex(ValueError, "Device changed"):
+                flash.main()
+            cmd.assert_not_called()
+
+
+class Interface(unittest.TestCase):
+    def test_gui(self):
+        try:
+            import ui
+
+            root = ui.tk.Tk()
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(str(exc))
         self.addCleanup(root.destroy)
-        window = ui.Window(root)
+        app = ui.Window(root, True)
+        root.geometry("990x670+30+30")
         root.update()
-        self.assertEqual(window.start["state"], "disabled")
-        for zh in (True, False):
-            window.toggle()
-            self.assertEqual(window.zh, zh)
-            dialog = ui.Consent(root, window.tr, "ab")
-            root.update()
-            self.assertEqual(dialog.go["state"], "disabled")
-            for name in p.CONSENT[:-1]:
-                dialog.flags[name].set(True)
-            dialog.changed()
-            dialog.accept()
-            self.assertFalse(dialog.result)
-            self.assertEqual(dialog.go["state"], "disabled")
-            dialog.flags[p.CONSENT[-1]].set(True)
-            dialog.changed()
-            self.assertEqual(dialog.go["state"], "normal")
-            dialog.destroy()
-            self.assertFalse(dialog.result)
-        window.report = {"can_build": True, "checks": []}
-        window.render()
-        window.slots.set("a")
-        self.assertIsNone(window.report)
-        self.assertEqual(window.start["state"], "disabled")
+        scan = next(
+            c for c in app.controls if c.winfo_class() == "Button" and c["text"] == "检查兼容性"
+        )
+        self.assertTrue(scan.winfo_ismapped())
+        self.assertGreaterEqual(scan.winfo_height(), scan.winfo_reqheight())
+        self.assertEqual(app.start["state"], "disabled")
+        app.toggle()
+        app.session = Mock()
+        old = app.session
+        app.report = {"can_build": True, "checks": []}
+        app.render()
+        self.assertEqual(app.start["state"], "normal")
+        app.mode.set("custom")
+        old.close.assert_called_once()
+        self.assertEqual(app.start["state"], "disabled")
+        app.choose()
+        root.update()
+        popup = next(c for c in root.winfo_children() if isinstance(c, ui.tk.Toplevel))
+        popup.destroy()
+        consent = ui.Consent(root, app.tr, "A")
+        self.assertEqual(len(consent.flags), 5)
+        self.assertFalse(any(v.get() for v in consent.flags.values()))
+        self.assertEqual(consent.go["state"], "disabled")
+        consent.destroy()
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

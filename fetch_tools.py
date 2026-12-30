@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PIN = json.loads((HERE / "pudding.json").read_text("utf8"))["tools"]
+PIN = json.loads((HERE / "tools.json").read_text("utf8"))
 DNA = (
     "https://raw.githubusercontent.com/ColdWindScholar/D.N.A3/"
     "b9dff5b871fd761399579f606dfa711571c43402/local/bin/Windows/AMD64/"

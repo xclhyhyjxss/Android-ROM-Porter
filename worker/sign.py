@@ -74,10 +74,79 @@ def vbmeta(file, header, ds):
     check(pubkey(file) == av.RSAPublicKey(str(KEY)).encode(), "wrong project key")
 
 
-def main():
-    KEY.parent.mkdir(parents=True, exist_ok=True)
-    S.mkdir(exist_ok=True, parents=True)
-    check(not KEY.exists(), "workspace must be fresh")
+def validate_inputs(names):
+    from inspect_rom import BASE, FRAMEWORK
+
+    descriptors = {}
+    for level in ("vbmeta", "vbmeta_system"):
+        _, header, items = parse(STOCK / (level + ".img"))
+        check(
+            header.flags == 0 and header.algorithm_type != 0,
+            level + " unsigned or unsupported flags",
+        )
+        descriptors[level] = items
+        for desc in items:
+            part = getattr(desc, "partition_name", "")
+            if not part:
+                continue
+            check(part in names or part in BASE, "Unknown AVB dependency: " + part)
+            if part not in names:
+                check((STOCK / (part + ".img")).is_file(), "Missing target " + part + ".img")
+            if isinstance(desc, av.AvbChainPartitionDescriptor):
+                check(
+                    part not in FRAMEWORK and part != "mi_ext", "unsupported nested chain " + part
+                )
+                check(
+                    desc.public_key == pubkey(STOCK / (part + ".img")),
+                    part + " public key mismatch",
+                )
+    check(
+        any(
+            isinstance(d, av.AvbChainPartitionDescriptor) and d.partition_name == "vbmeta_system"
+            for d in descriptors["vbmeta"]
+        ),
+        "Expected separate chained vbmeta_system",
+    )
+    for n in names:
+        if n in FRAMEWORK or n == "mi_ext":
+            check(
+                sum(
+                    isinstance(d, av.AvbHashtreeDescriptor) and d.partition_name == n
+                    for group in descriptors.values()
+                    for d in group
+                )
+                == 1,
+                "Expected a unique target hashtree descriptor for " + n,
+            )
+    return descriptors
+
+
+def new_tree(name):
+    f = S / (name + ".img")
+    try:
+        entries = parse(f)[2]
+    except (av.AvbError, ValueError, LookupError):
+        entries = []
+    trees = [
+        v for v in entries if isinstance(v, av.AvbHashtreeDescriptor) and v.partition_name == name
+    ]
+    if not trees and name in ("system", "system_ext"):
+        alt = ROOT / "donor/images/vbmeta_system.img"
+        if alt.is_file():
+            trees = [
+                v
+                for v in parse(alt)[2]
+                if isinstance(v, av.AvbHashtreeDescriptor) and v.partition_name == name
+            ]
+    check(len(trees) == 1 and trees[0].root_digest, "Missing AVB tree: " + name)
+    return trees[0]
+
+
+def main(plan):
+    from inspect_rom import BASE, FRAMEWORK
+
+    validate_inputs(list(plan))
+    S.mkdir(parents=True, exist_ok=False)
     sp.run(
         [
             "openssl",
@@ -93,69 +162,68 @@ def main():
         stderr=sp.DEVNULL,
     )
     pub = av.RSAPublicKey(str(KEY)).encode()
-    (REPORT / "port.avbpubkey").write_bytes(pub)
-    for name in ["boot", "recovery", "vendor_boot", "dtbo", "countrycode", "pvmfw", "init_boot"]:
-        src = STOCK / (name + ".img")
-        dst = S / src.name
-        if dst.exists():
-            check(
-                sha256(src.read_bytes()).digest() == sha256(dst.read_bytes()).digest(),
-                "wrong stock file",
+    for n in BASE:
+        f = STOCK / (n + ".img")
+        if n not in ("vbmeta", "vbmeta_system") and f.is_file():
+            install(f, S / f.name)
+    for name, item in plan.items():
+        f = S / (name + ".img")
+        if name in ("mi_ext", "product"):
+            shutil.copyfile(B / "images" / f.name, f)
+            if f.stat().st_size < 65536:
+                with f.open("ab") as fd:
+                    fd.truncate(65536)
+            cmd(
+                "add_hashtree_footer",
+                "--image",
+                f,
+                "--partition_name",
+                name,
+                "--hash_algorithm",
+                "sha256",
+                "--do_not_generate_fec",
+                "--block_size",
+                "4096",
+                "--salt",
+                sha256(("porter-0.2-" + name).encode()).hexdigest(),
             )
         else:
-            install(src, dst)
-    for name in ["vendor", "odm", "system_dlkm", "vendor_dlkm"]:
-        install(ROOT / "03_images/pudding" / (name + "_a.img"), S / (name + ".img"))
-    for name in ["system", "system_ext"]:
-        install(ROOT / "03_images/flyme" / (name + ".img"), S / (name + ".img"))
-    for name in ["product", "mi_ext"]:
-        f = S / (name + ".img")
-        shutil.copyfile(B / "images" / f.name, f)
-        if f.stat().st_size < 65536:
-            with f.open("ab") as fd:
-                fd.truncate(65536)
-        cmd(
-            "add_hashtree_footer",
-            "--image",
-            f,
-            "--partition_name",
-            name,
-            "--hash_algorithm",
-            "sha256",
-            "--do_not_generate_fec",
-            "--block_size",
-            "4096",
-            "--salt",
-            sha256(("pudding-12.7-" + name).encode()).hexdigest(),
+            install(ROOT / item["source"] / "images" / f.name, f)
+    donor = ROOT / "donor/images/vbmeta_system.img"
+    incoming = parse(donor)[2] if donor.is_file() else []
+
+    def framework_property(d):
+        return isinstance(d, av.AvbPropertyDescriptor) and any(
+            d.key.startswith("com.android.build." + n + ".") for n in FRAMEWORK if n in plan
         )
-    _, h, ds = parse(STOCK / "vbmeta_system.img")
-    _, _, flyme = parse(ROOT / "03_images/flyme/vbmeta_system.img")
-    target = ["system", "product", "system_ext"]
-    merged = [
-        d
-        for d in flyme
-        if isinstance(d, av.AvbPropertyDescriptor) and d.key.split(".")[3] in target
-    ]
-    check(len(merged) == 9, "unexpected Android metadata properties")
-    for name in target:
-        (tree,) = [
-            d for d in parse(S / (name + ".img"))[2] if isinstance(d, av.AvbHashtreeDescriptor)
-        ]
-        check(tree.partition_name == name and tree.root_digest, "root digest missing")
-        merged.append(tree)
-    vbmeta(S / "vbmeta_system.img", h, merged)
-    _, h, ds = parse(STOCK / "vbmeta.img")
-    # Keep the original OEM init_boot descriptor. Never import a personal root image.
-    for idx, d in enumerate(ds):
-        name = getattr(d, "partition_name", None)
-        if name == "mi_ext":
-            (ds[idx],) = [
-                t for t in parse(S / "mi_ext.img")[2] if isinstance(t, av.AvbHashtreeDescriptor)
-            ]
-        elif name == "vbmeta_system":
-            d.public_key = pub
-        elif name in ("boot", "recovery"):
-            check(d.public_key == pubkey(S / (name + ".img")), name + " key")
-    vbmeta(S / "vbmeta.img", h, ds)
-    print("Signed, verifying all images", flush=True)
+
+    for level in ("vbmeta_system", "vbmeta"):
+        f = level + ".img"
+        _, h, items = parse(STOCK / f)
+        rewritten = []
+        for desc in items:
+            name = getattr(desc, "partition_name", "")
+            if framework_property(desc):
+                continue
+            if name in (*FRAMEWORK, "mi_ext"):
+                desc = new_tree(name)
+            if name == "vbmeta_system":
+                desc.public_key = pub
+            rewritten.append(desc)
+        if level == "vbmeta_system":
+            rewritten.extend(d for d in incoming if framework_property(d))
+        vbmeta(S / f, h, rewritten)
+        out = parse(S / f)[1]
+        for k in ("flags", "rollback_index", "rollback_index_location"):
+            check(getattr(h, k) == getattr(out, k), "changed AVB rollback or flags")
+        extra = []
+        for desc in rewritten:
+            if isinstance(desc, av.AvbChainPartitionDescriptor):
+                k = desc.partition_name
+                (REPORT / (k + ".avbpubkey")).write_bytes(desc.public_key)
+                extra += [
+                    "--expected_chain_partition",
+                    f"{k}:{desc.rollback_index_location}:../../06_reports/{k}.avbpubkey",
+                ]
+        cmd("verify_image", "--image", f, "--key", KEY, *extra)
     cmd("verify_image", "--image", "vbmeta.img", "--follow_chain_partitions")

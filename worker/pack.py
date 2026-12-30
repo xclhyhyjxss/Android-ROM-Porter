@@ -6,7 +6,7 @@ import subprocess as sp
 
 from super_lp import BIN, REPORT, ROOT, check, parts
 
-LP = json.loads((REPORT / "pudding_lp.json").read_text())
+LP = json.loads((REPORT / "layout.json").read_text())
 PKG = ROOT / "output"
 S = ROOT / "07_build/signed"
 
@@ -37,7 +37,7 @@ def make(slot):
         device,
         "--device",
         f"{device}:{LP['bytes']}:{LP['alignment']}:{LP['alignment_offset']}",
-        "--virtual-ab",
+        *(["--virtual-ab"] if LP["flags"] & 1 else []),
         "--sparse",
         "--block-size",
         LP["block_size"],
@@ -45,6 +45,10 @@ def make(slot):
     for group in LP["groups"][1:]:
         args += ["--group", group["name"] + ":" + str(group["max_bytes"])]
     hashes = {}
+    from inspect_rom import capacity, read_layout
+
+    planned = {stem: (S / (stem + ".img")).stat().st_size for stem in read_layout(LP)}
+    check(capacity(LP, planned, slot)[0], "super group capacity exceeded")
     for name, p in LP["partitions"].items():
         stem = name[:-2]
         check(p["attr"] == 1 and name[-2:] in ("_a", "_b"), "invalid partition " + name)
@@ -54,9 +58,9 @@ def make(slot):
         if size:
             args += ["--image", name + "=" + source.relative_to(ROOT).as_posix()]
             hashes[name] = digest(source)
-            if stem in ["vendor", "odm", "system_dlkm", "vendor_dlkm"]:
+            if stem not in ("system", "system_ext", "product", "mi_ext"):
                 check(
-                    hashes[name] == LP["partitions"][stem + "_a"]["sha256"],
+                    hashes[name] == LP["partitions"][read_layout(LP)[stem]]["sha256"],
                     name + " differs from stock",
                 )
     args += ["--output", file.relative_to(ROOT).as_posix()]

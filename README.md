@@ -1,40 +1,44 @@
 # Android ROM Porter
 
-**0.1.0 · Windows x64 · Offline research build · [简体中文](README.zh-CN.md)**
+**v0.2.0 · Windows x64 · Offline research tool · [简体中文](README.zh-CN.md)**
 
-Compare a target factory image set with a donor Android OTA payload. Produce local, slot-specific research archives for one pinned device pair. No flashing, device access, network calls at runtime or firmware distribution.
+Use a target phone’s factory firmware as the hardware base and a donor ROM as the Android framework source. The app reads both builds, checks whether it can assemble the selected layout, and writes local ZIP64 archives. Version 0.2.0 replaces the fixed device profile with image inspection. Device support depends on the partition layout, filesystems and AVB chain.
 
-> **Do not flash these outputs.**  An unresolved RealityTap service dependency may prevent startup. The stock boot chain and the new test key do not establish OEM trust. Back up full device storage, the baseband, device-specific NV and calibration partitions, and personal files to independent storage. Verify a recovery plan. Switching slots cannot restore the shared super partition.
+> **Do not flash an untested build.** Static analysis cannot establish that Android will boot or that radio, cameras, data, root or updates will work. Back up the full device storage, baseband firmware, device-specific NV and calibration partitions, and personal files to independent storage. Check your recovery plan. Replacing a shared `super` can destroy the fallback slot.
 
-## Supported inputs
+## Get started
 
-| Role | Device and build | Select this folder |
+1. Install 64-bit Python with Tcl/Tk and the Windows launcher. Use Python 3.10 or 3.11 and Git for Windows in its default location. Use a private, writable local NTFS volume with room for extraction, repacking and the selected outputs. The tool estimates space again after staging.
+2. Review [third-party dependencies](THIRD_PARTY.md). Place the six verified tools in `tools` beside the extracted `Android-ROM-Porter` folder, or run `py -3 -B fetch_tools.py --download` from inside the source folder. Only the optional downloader needs network access. The source ZIP contains no firmware or third-party binaries.
+3. Extract each trusted ROM into a separate directory. Create a separate empty output directory such as `runs` beside the source. Start `Launch.cmd`. Select target, donor, tools and output folders.
+4. Select A, B or A + B **on the target**. These letters are independent of the target and donor roles. Pick an output type, then choose **Analyze compatibility**. Save the JSON for review. Changes to settings discard the staged files and require another analysis.
+5. If analysis allows an offline build, review the warnings and five confirmations before generating any archive. Cancel if any statement is untrue. The app cannot verify that backups exist. It does not store the answers, contact a phone or upload files.
+
+## What can be inspected or built
+
+| Source | Target | Donor |
 | --- | --- | --- |
-| Target phone A | Xiaomi 17 China standard model, pudding, OS3.0.318.0.WPCCNXM | Extracted factory `images` with sparse `super.img` and nine boot-chain inputs |
-| Donor phone B | Meizu 22, Flyme 12.7.0.0A | Folder containing full `payload.bin`, CrAU v2 |
+| Factory directory with one sparse or raw `super.img` | Build when the boot set, layout and AVB checks pass | Supported for compatible logical images |
+| Extracted full OTA with `payload.bin` | Inspect | Supported for compatible full payloads |
+| Directory of raw logical images starting with `system.img` or a consistent slot suffix | Inspect | Supported when all required images and AVB descriptors are present |
+| System `build.prop` or expanded property tree | Version inspection | Version inspection |
 
-Phone A/B identify roles. Slot A/B identify two alternative layouts on the target. This version accepts extracted folders. Unpack any outer archive first. A valid file header alone cannot enable building. Other pairs and changed binaries fail closed. The public profile contains file hashes, layout data and sizes only.
+The builder supports single-device dynamic partitions with paired, read-only A/B entries, one populated copy per partition, matching metadata copies, 4 KiB blocks and zero alignment offset. It needs target `boot.img`, `vbmeta.img`, chained `vbmeta_system.img` and every referenced stock dependency. The donor must supply the corresponding `system`, `system_ext` and `product` partitions present in the target layout. Product adaptation requires EROFS. Ext4 metadata inspection via 7-Zip is experimental. Multi-device super, snapshots, incremental OTAs, split sparse files and arbitrary vendor installers are outside this release.
 
-## Quick start
+Checks compare system API levels, Android release labels and CPU ABI. Vendor SDK, platform, kernel, VINTF framework levels, HAL names and SELinux labels are reported separately. A **block** prevents generation. A **risk**, **review** or **unknown** requires investigation even if the build is possible. This tool does not run the platform VINTF matcher or load the policies. Every report keeps `device_ready` false.
 
-1. Install 64-bit Python 3.10 or 3.11 with Tcl/Tk and the Windows Python launcher. Install Git for Windows in its default location for OpenSSL. Use a short, writable local NTFS path outside synced folders. A local administrator account is unnecessary.
-2. Review [external tools](THIRD_PARTY.md). In this source directory, either place the six exact dependencies in a sibling `tools` directory or explicitly request the optional one-time download with `py -3 fetch_tools.py --download`. No ROMs are downloaded. Do not use untrusted tool builds.
-3. Double-click `Launch.cmd` or run `py -3 -B -X utf8 ui.py`. Choose the two input folders, local tools and a **private** output folder. Allow 85 GiB free for one slot or 100 GiB for both, including temporary extraction and readback.
-4. Select A, B or A + B. Click **Analyze compatibility**. Save the JSON report if needed. Review risks even when offline assembly is available. For unsupported pairs stop here. Do not override mismatching hashes.
-5. For an authorized local experiment only, choose **Build test ZIPs** and review all five acknowledgements. Cancel if any is untrue. This app never verifies backup quality or reads a phone. Confirmation is not stored. All input hashes are checked again. Extraction and compression can take minutes. Wait for completion.
+## Choose an output
 
-## Interpreting results
+| Mode | Archive contents |
+| --- | --- |
+| Full Fastboot | Complete OS set for the supported layout, including rebuilt `super` and AVB images, available target boot images, manifest, standalone verifier, Windows and shell launchers. Selected stock firmware may be present as reference files only. |
+| System only | Exactly `port_a/super.img` or `port_b/super.img`, `port/vbmeta.img` and `port/vbmeta_system.img`. |
+| Custom | Only selected, validated images under `images/`. Choose whole super or logical partitions and supported boot files. No installer is included. |
 
-- **Pass** applies only to the stated offline check. **Blocked** prevents generation. **Boot risk** prevents any claim of device readiness. **Review** requires manual investigation. **Unknown** has no direct evidence.
-- The SDK, ABI, FCM and service notes in the preview come from a profile selected by exact SHA-256. The build additionally checks target and donor SDK properties, target ABI, original LP metadata, product identity, filesystem readback, AVB descriptors, rollback data and all eight resulting partitions. This is not a full VINTF, SELinux or hardware test.
-- Each new output directory contains `analysis.json`, `artifacts.json`, `SHA256SUMS.txt`, a warning and one ZIP64 per selected slot. ZIPs use Store by default. Optional Deflate trades time for space. Archive filenames contain the selected slot. A ZIP holds exactly `port_{a|b}/super.img` and `port/vbmeta{,_system}.img`. There are no install scripts, OTA installers, modem files or backup images.
-- A fresh temporary RSA-4096 key is generated per run. The worker retains the original stock init_boot descriptor. It does not consume patched root images. Identical super images can have different archive hashes because each run signs new metadata. Never mix separate builds.
-- Both variants allocate all eight logical images to one slot and zero bytes to the other. The archives are alternatives. Neither is a recovery path. No support is claimed for root, encrypted data, cellular service, cameras, hotspot, updates or a usable desktop.
+The full bundle is for an existing matching stock base. It omits OEM provisioning, bootloader recovery, data formatting and device-specific calibration. The desktop app has no flashing operation. Running the extracted full bundle’s `flash_all.bat` or `flash_package.py` without arguments performs **offline verification only**. The separate writer has an explicit interactive write mode for developers. No physical write path has been validated. Stock boot images can remove root. Never mix images or keys from separate runs.
 
-## Maintenance
+Each selected slot gets its own ZIP. Only one slot has populated logical partitions in each rebuilt super. The other slot is empty. The output folder also contains warning text, `analysis.json`, `artifacts.json`, `SHA256SUMS.txt`, layout readbacks and, when applicable, `product_changes.json`. Store mode is faster. Deflate may reduce disk use. A new temporary AVB key is used per run and discarded afterwards. Verification checks internal consistency only. OEM trust remains unverified.
 
-Run `py -3 -B -X utf8 test_porter.py -v` on an interactive Windows desktop for synthetic negative tests and the consent dialog checks. No vendor files are required. See [maintenance and release checklist](MAINTAINING.md) for the worker contract and test boundaries.
+## Maintenance and licensing
 
-## License and rights
-
-Original code and documentation in this source bundle are offered under [Apache-2.0](LICENSE). This grant does not cover OEM firmware, generated system images, trademarks or third-party programs. This project is independent of Xiaomi, Meizu and Google. Use only inputs you have the right to process. Do not distribute generated images without the required permissions. The software is provided as-is, subject to applicable law. No guarantee of recovery or fitness for a particular device is made.
+Read [maintenance and test instructions](MAINTAINING.md) and the [Chinese upgrade guide](UPGRADE-v0.2.0.zh-CN.md). Original code and documentation are available under [Apache-2.0](LICENSE). Firmware, generated images, external programs and trademarks are outside that grant. Use only firmware you may lawfully process. Do not distribute vendor files without permission. This independent project provides no guarantee of bootability or recovery.

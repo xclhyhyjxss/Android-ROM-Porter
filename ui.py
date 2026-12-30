@@ -15,6 +15,7 @@ NAVY, INK, MUTED, TEAL = "#132b39", "#182f40", "#465f71", "#006f62"
 BG, WHITE, LINE, RED = "#edf2f5", "#ffffff", "#d9e3e9", "#ad3323"
 HOME = porter.APP.parent
 STATES = {
+    "info": ("Info", "信息", "#24456f", "#e6eefa"),
     "pass": ("Pass", "通过", TEAL, "#e0f5ee"),
     "block": ("Blocked", "阻断", RED, "#ffede8"),
     "risk": ("Boot risk", "启动风险", RED, "#ffede8"),
@@ -22,6 +23,19 @@ STATES = {
     "unknown": ("Unknown", "未知", MUTED, BG),
 }
 KEYS = {
+    "Images": "镜像",
+    "Release": "主版本",
+    "Target HW": "目标硬件",
+    "Donor HW": "供体硬件",
+    "Services": "服务标签",
+    "Board": "平台",
+    "Kernel": "内核",
+    "Identity": "设备名",
+    "Layer SDK": "分层 API",
+    "CPU ABI": "架构",
+    "Custom": "自定义",
+    "Missing": "缺失文件",
+    "Capacity": "容量",
     "Target": "目标机",
     "Donor": "供体机",
     "Boot set": "引导链",
@@ -162,9 +176,9 @@ class Consent(tk.Toplevel):
 class Window:
     def __init__(self, root, zh=False, defaults=None):
         self.root, self.zh = root, zh
-        root.title("Android ROM Porter   /   0.1.0")
+        root.title("Android ROM Porter   /   0.2.0")
         root.geometry(
-            f"{min(1160, root.winfo_screenwidth() - 36)}x{min(790, root.winfo_screenheight() - 88)}"
+            f"{min(1160, root.winfo_screenwidth() - 36)}x{min(850, root.winfo_screenheight() - 72)}"
         )
         root.minsize(990, 670)
         root.configure(bg=BG)
@@ -184,9 +198,14 @@ class Window:
                 ]
             )
         ]
-        self.slots = tk.StringVar(root, value="ab")
+        self.slots = tk.StringVar(root, value="a")
+        self.mode = tk.StringVar(root, value="lite")
+        self.custom = tk.StringVar(root, value="system,system_ext,product")
+        self.session = None
+        self.options = []
+
         self.compressed = tk.BooleanVar(root)
-        for v in self.values + [self.slots]:
+        for v in self.values + [self.slots, self.mode, self.custom, self.compressed]:
             v.trace_add("write", self.invalidate)
         self.draw()
         self.root.after(100, self.poll)
@@ -201,6 +220,7 @@ class Window:
                 self.tr("Wait for the local task to finish.", "请等待本地任务完成。"),
             )
         else:
+            self.discard()
             self.root.destroy()
 
     def toggle(self):
@@ -215,7 +235,7 @@ class Window:
         top = box(self.root, NAVY)
         top.pack(fill="x")
         label(top, "Android ROM Porter", 18, WHITE, True).pack(side="left", padx=(24, 14), pady=15)
-        label(top, "0.1.0   /   " + tr("OFFLINE LAB", "离线实验室"), 9, "#8bdace", True).pack(
+        label(top, "0.2.0   /   " + tr("OFFLINE LAB", "离线实验室"), 9, "#8bdace", True).pack(
             side="left"
         )
         lang = button(top, "English" if self.zh else "简体中文", self.toggle)
@@ -244,21 +264,30 @@ class Window:
         self.status = label(foot, "", 10, MUTED, wraplength=600, justify="left")
         self.status.pack(side="left", fill="x", expand=True, padx=20)
         main = box(self.root, BG)
-        main.pack(fill="both", expand=True, padx=20, pady=18)
-        left = box(main, width=375)
+        main.pack(fill="both", expand=True, padx=18, pady=10)
+        left = box(main, width=384)
         left.pack(side="left", fill="y", padx=(0, 16))
         left.pack_propagate(False)
-        form = box(left)
-        form.pack(fill="both", expand=True, padx=18, pady=16)
+        scan = button(left, tr("Analyze compatibility", "检查兼容性"), lambda: self.run(None), True)
+        scan.pack(side="bottom", fill="x", padx=16, pady=8)
+        pane = tk.Canvas(left, highlightthickness=0, bg=WHITE)
+        form_scroll = ttk.Scrollbar(left, orient="vertical", command=pane.yview)
+        pane.configure(yscrollcommand=form_scroll.set)
+        form_scroll.pack(side="right", fill="y")
+        pane.pack(fill="both", expand=True, padx=(12, 4), pady=(8, 0))
+        form = box(pane)
+        form_view = pane.create_window(0, 0, anchor="nw", window=form)
+        form.bind("<Configure>", lambda _: pane.configure(scrollregion=pane.bbox("all")))
+        pane.bind("<Configure>", lambda e: pane.itemconfigure(form_view, width=e.width))
         label(form, tr("01    Firmware inputs", "01    固件来源"), 14, INK, True).pack(fill="x")
         names = [
-            tr("Target A   ·   factory images", "目标机 A   ·   原厂 images 目录"),
-            tr("Donor B   ·   payload.bin folder", "供体机 B   ·   payload.bin 所在目录"),
+            tr("Target A   ·   factory ROM", "目标机 A   ·   原厂固件"),
+            tr("Donor B   ·   system source", "供体机 B   ·   系统来源"),
             tr("Verified tools folder", "本地工具目录"),
             tr("Output folder", "输出目录"),
         ]
         for i, title in enumerate(names):
-            label(form, title, 10, MUTED, True).pack(fill="x", pady=(7, 3))
+            label(form, title, 10, MUTED, True).pack(fill="x", pady=(4, 2))
             row = box(form, BG)
             row.pack(fill="x")
             browse = button(row, tr("Browse", "浏览"), lambda idx=i: self.browse(idx))
@@ -282,7 +311,7 @@ class Window:
             10,
             MUTED,
             True,
-        ).pack(fill="x", pady=(14, 4))
+        ).pack(fill="x", pady=(5, 2))
         row = box(form)
         row.pack(fill="x")
         for value, title in [("a", "A"), ("b", "B"), ("ab", "A + B")]:
@@ -303,19 +332,46 @@ class Window:
             )
             radio.pack(side="left", expand=True, fill="x", padx=2)
             self.controls.append(radio)
+        label(form, tr("Package type", "输出类型"), 10, MUTED, True).pack(fill="x", pady=(5, 2))
+        row = box(form)
+        row.pack(fill="x")
+        for value, en, zh in [
+            ("full", "Full Fastboot", "完整线刷"),
+            ("lite", "System only", "精简系统"),
+            ("custom", "Custom", "自定义"),
+        ]:
+            btn = tk.Radiobutton(
+                row,
+                text=tr(en, zh),
+                variable=self.mode,
+                value=value,
+                indicatoron=False,
+                bg=BG,
+                fg=INK,
+                selectcolor="#91e0cd",
+                activebackground="#d2eee9",
+                relief="flat",
+                bd=0,
+                font=("Microsoft YaHei UI", 9, "bold"),
+                pady=5,
+            )
+            btn.pack(side="left", expand=True, fill="x", padx=2)
+            self.controls.append(btn)
+        row = box(form)
+        row.pack(fill="x", pady=(5, 2))
         compress = tk.Checkbutton(
-            form,
-            text=tr("Compress ZIPs (slower)", "启用 ZIP 压缩（耗时更长）"),
+            row,
+            text=tr("Deflate ZIP", "压缩 ZIP"),
             bg=WHITE,
             variable=self.compressed,
             font=("Microsoft YaHei UI", 10),
             fg=MUTED,
             activebackground=WHITE,
         )
-        compress.pack(anchor="w", pady=8)
-        scan = button(form, tr("Analyze compatibility", "检查兼容性"), lambda: self.run(None), True)
-        scan.pack(side="bottom", fill="x")
-        self.controls.extend([scan, compress])
+        compress.pack(side="left")
+        choose = button(row, tr("Select partitions…", "选择分区…"), self.choose)
+        choose.pack(side="right")
+        self.controls.extend([scan, compress, choose])
         right = box(main)
         right.pack(fill="both", expand=True)
         label(right, tr("02    Compatibility report", "02    兼容性报告"), 14, INK, True).pack(
@@ -346,7 +402,13 @@ class Window:
                     row.detail.config(wraplength=max(180, e.width - 204))
 
         canvas.bind("<Configure>", resize)
-        self.root.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
+
+        def wheel(e):
+            widget = self.root.winfo_containing(e.x_root, e.y_root)
+            area = pane if str(widget).startswith(str(left) + ".") else canvas
+            area.yview_scroll(-int(e.delta / 120), "units")
+
+        self.root.bind("<MouseWheel>", wheel)
         self.render()
 
     def browse(self, i):
@@ -354,7 +416,91 @@ class Window:
         if path:
             self.values[i].set(str(Path(path)))
 
-    def invalidate(self, *_):
+    def choose(self):
+        popup = tk.Toplevel(self.root)
+        popup.title(self.tr("Custom partitions", "自定义分区"))
+        popup.configure(bg=WHITE)
+        popup.transient(self.root)
+        popup.grab_set()
+        body = box(popup)
+        body.pack(padx=18, pady=16)
+        label(
+            body,
+            self.tr("Image export only · no installer", "仅导出选中镜像，不含安装器"),
+            12,
+            INK,
+            True,
+        ).pack(fill="x")
+        label(
+            body,
+            self.tr(
+                "Select whole super or individual images. Availability is checked on scan.",
+                "可选整个 super 或单独分区，分析时将核对可用性。",
+            ),
+            9,
+            MUTED,
+        ).pack(fill="x", pady=8)
+        listing = box(body)
+        listing.pack(fill="x")
+        current = set(self.custom.get().split(","))
+        choices = self.options or [
+            "super",
+            "vbmeta",
+            "vbmeta_system",
+            "system",
+            "system_ext",
+            "product",
+            "vendor",
+            "odm",
+            "vendor_dlkm",
+            "system_dlkm",
+            "mi_ext",
+            "boot",
+            "init_boot",
+            "vendor_boot",
+            "dtbo",
+            "recovery",
+            "pvmfw",
+            "vbmeta_vendor",
+            "vendor_kernel_boot",
+            "countrycode",
+            "vendor_bootconfig",
+        ]
+        flags = {}
+        for i, n in enumerate(choices):
+            v = tk.BooleanVar(body, value=n in current)
+            flags[n] = v
+            tk.Checkbutton(
+                listing,
+                text=n,
+                variable=v,
+                bg=WHITE,
+                activebackground=WHITE,
+                anchor="w",
+                font=("Segoe UI", 10),
+            ).grid(row=i // 3, column=i % 3, sticky="w", padx=8, pady=1)
+
+        def accept():
+            names = [n for n, v in flags.items() if v.get()]
+            if not names:
+                return
+            self.custom.set(",".join(names))
+            self.mode.set("custom")
+            popup.destroy()
+
+        button(body, self.tr("Use selection", "使用所选分区"), accept, True).pack(
+            fill="x", pady=(10, 0)
+        )
+
+    def discard(self):
+        if self.session:
+            self.session.close()
+            self.session = None
+
+    def invalidate(self, name, *_):
+        if any(str(v) == name for v in self.values):
+            self.options = []
+        self.discard()
         self.report = None
         self.render()
 
@@ -362,7 +508,7 @@ class Window:
         tr = self.tr
         for w in self.listing.winfo_children():
             w.destroy()
-        ok = self.report and self.report["can_build"]
+        ok = self.report and self.report["can_build"] and self.session is not None
         self.save.config(state="normal" if self.report and not self.busy else "disabled")
         self.start.config(state="normal" if ok and not self.busy else "disabled")
         if not self.report:
@@ -374,14 +520,25 @@ class Window:
                 bg=BG,
             )
             self.banner.configure(bg=BG)
+            if self.mode.get() == "custom":
+                self.banner_text.config(
+                    text=self.tr("Selected: ", "已选分区：") + self.custom.get()
+                )
+            elif self.mode.get() == "full":
+                self.banner_text.config(
+                    text=tr(
+                        "Includes stock boot images. Root may be lost.",
+                        "含目标原厂启动链，可能失去 root。",
+                    )
+                )
             self.status.config(
                 text=tr("Analysis is read-only. Nothing is uploaded.", "分析只读，文件不会上传。")
             )
             hints = [
                 (
                     "A",
-                    "Xiaomi 17  /  pudding",
-                    "OS3.0.318.0.WPCCNXM",
+                    tr("Target hardware", "目标硬件"),
+                    "super.img  +  boot  +  AVB",
                     tr(
                         "Select images containing super.img and the original boot chain.",
                         "请选择包含 super.img 和原厂启动链文件的 images 文件夹。",
@@ -389,11 +546,11 @@ class Window:
                 ),
                 (
                     "B",
-                    "Meizu 22  /  Flyme",
-                    "12.7.0.0A",
+                    tr("Donor framework", "供体系统"),
+                    "payload.bin  /  super.img  /  system.img",
                     tr(
-                        "Select the folder containing the extracted full payload.bin.",
-                        "请选择解压后包含完整 payload.bin 的文件夹。",
+                        "Select extracted firmware. A system build.prop alone supports inspection.",
+                        "支持解压后的全量 OTA、线刷包与独立镜像。只提供系统 build.prop 可检查版本。",
                     ),
                 ),
                 (
@@ -471,7 +628,7 @@ class Window:
     def confirm(self):
         if not self.report or not self.report["can_build"] or self.busy:
             return
-        dialog = Consent(self.root, self.tr, self.slots.get())
+        dialog = Consent(self.root, self.tr, self.slots.get() + " / " + self.mode.get())
         self.root.wait_window(dialog)
         if dialog.result:
             self.run(dialog.result)
@@ -486,7 +643,7 @@ class Window:
         for widget in self.controls:
             widget.config(state="disabled")
         args = [v.get() for v in self.values] + [self.slots.get()]
-        compressed = self.compressed.get()
+        mode, custom, compressed = self.mode.get(), self.custom.get(), self.compressed.get()
         self.status.config(text=self.tr("Checking inputs…", "正在检查输入文件…"))
 
         def worker():
@@ -495,10 +652,13 @@ class Window:
 
             try:
                 if answers is None:
-                    result = porter.analyze(*args, send)
+                    self.discard()
+                    cfg = porter.settings(*args, [mode], custom, compressed)
+                    self.session = porter.Session(cfg)
+                    result = self.session.analyze(send)
                     self.messages.put(("report", result))
                 else:
-                    result = porter.build(*args, compressed, answers, send)
+                    result = self.session.build(answers, send)
                     self.messages.put(("done", result))
             except Exception as ex:  # noqa: BLE001 - marshal all worker failures to the Tk thread
                 self.messages.put(("error", f"{type(ex).__name__}: {ex}"))
@@ -519,7 +679,9 @@ class Window:
                 widget.config(state="normal")
             if kind == "report":
                 self.report = result
-            elif kind == "error":
+                self.options = result["options"]
+            elif kind in ("error", "done"):
+                self.discard()
                 self.report = None
             self.render()
             if kind == "error":

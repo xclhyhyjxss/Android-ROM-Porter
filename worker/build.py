@@ -1,157 +1,97 @@
-"""Run only inside the orchestrator's clean work directory."""
+"""Separate process rooted in a private, disposable run directory."""
 
 import json
+import shutil
 import sys
-import zipfile
 from pathlib import Path
 
-import product
-from super_lp import BIN, REPORT, ROOT, STOCK, check, parts, sha256
+from exports import export_slot
+from inspect_rom import REPORT, ROOT, check, digest, evaluate, prepare, step
 
 
-def step(text):
-    print(">> " + text, flush=True)
+def snapshot():
+    return {
+        p.relative_to(ROOT).as_posix(): digest(p)
+        for name in ("target", "donor", "stock", "06_reports")
+        for p in (ROOT / name).rglob("*")
+        if p.is_file()
+    }
 
 
-def extract(image, folder):
-    product.run(
-        "extract_" + image.stem,
-        [
-            BIN / "extract.erofs.exe",
-            "-i",
-            image.relative_to(ROOT).as_posix(),
-            "-T6",
-            "-x",
-            "-o",
-            "04_tree/" + folder,
-        ],
+def scan(config):
+    prepare(config)
+    report = evaluate(config)
+    step("Recording the staged image set")
+    report["snapshot"] = snapshot()
+    (ROOT / "review.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8"
     )
 
 
-def archive(slot, dest, images, compressed):
-    from pack import digest
-
-    items = {f"port_{slot}/super.img": images / f"port_{slot}/super.img"}
-    items.update(
-        {
-            "port/" + name: ROOT / "07_build/signed" / name
-            for name in ("vbmeta.img", "vbmeta_system.img")
-        }
-    )
-    expected = {name: digest(path) for name, path in items.items()}
-    method = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
-    with zipfile.ZipFile(dest, "x", method, compresslevel=1 if compressed else None) as z:
-        for name, path in items.items():
-            z.write(path, name)
-    with zipfile.ZipFile(dest) as z:
-        check(z.namelist() == list(items), "archive entries changed")
-        for name, value in expected.items():
-            h = sha256()
-            with z.open(name) as f:
-                for chunk in iter(lambda: f.read(8 << 20), b""):
-                    h.update(chunk)
-            check(h.hexdigest() == value, "ZIP readback failed: " + name)
-    return {"sha256": digest(dest), "bytes": dest.stat().st_size, "members": expected}
-
-
-def run(slots, compressed):
-    profile = json.loads(
-        Path(__file__).resolve().parents[1].joinpath("pudding.json").read_text("utf8")
-    )
-    check(slots in ("a", "b", "ab"), "invalid slot selection")
-    step("Unpacking target dynamic partitions")
-    xiaomi = ROOT / "03_images/pudding"
-    info = parts(STOCK / "super.img", xiaomi)
-    check(info == profile["source_lp"], "target LP or source partition mismatch")
-    (REPORT / "pudding_lp.json").write_text(json.dumps(info))
-    step("Extracting donor payload with integrity checks")
-    product.run(
-        "payload",
-        [
-            BIN / "payload-dumper-go.exe",
-            "-c",
-            "6",
-            "-p",
-            "system,system_ext,product,vbmeta_system",
-            "-o",
-            "03_images/flyme",
-            "payload.bin",
-        ],
-    )
-    flyme = ROOT / "03_images/flyme"
-    step("Reading EROFS metadata and verifying SDK, ABI and product identity")
-    for stem in ("odm_a", "product_a"):
-        extract(xiaomi / (stem + ".img"), "pudding")
-    extract(flyme / "product.img", "flyme")
-    target = product.props(ROOT / "04_tree/pudding/odm_a/etc/build.prop")
-    donor = product.props(ROOT / "04_tree/flyme/product/etc/build.prop")
-    check(
-        target["ro.odm.build.version.sdk"]
-        == donor["ro.product.build.version.sdk"]
-        == str(profile["sdk"]),
-        "SDK mismatch",
-    )
-    check(target["ro.odm.product.cpu.abilist"] == profile["abi"], "unexpected board ABI")
-    step("Adapting product and mi_ext, preserving permissions and checking readback")
-    product.prepare()
-    for stem in ("mi_ext", "product"):
-        product.build(stem)
-    step("Creating temporary test key and verifying the stock-init_boot AVB chain")
+def compile_rom(config, report):
+    import pack
+    import product
     import sign
 
+    check(report["can_build"], "Compatibility checks blocked this build")
+    check(report["snapshot"] == snapshot(), "Staged files changed. Analyze again.")
+    fresh = evaluate(config)
+    check(
+        fresh["can_build"]
+        and all(
+            fresh[k] == report[k] for k in ("inputs", "plan", "modes", "slots", "custom", "options")
+        ),
+        "Compatibility or available storage changed",
+    )
+    target = report["inputs"]["target"]
+    plan = report["plan"]
+    step("Adapting product and checking EROFS readback")
+    if "product" in plan:
+        product.prepare(target, "mi_ext" in plan)
+        for name in ("product", "mi_ext"):
+            if name in plan:
+                product.build(name)
+    else:
+        check("mi_ext" not in plan, "mi_ext requires product")
+    step("Generating and verifying a temporary AVB chain")
     try:
-        sign.main()
-        oem = sign.pubkey(STOCK / "vbmeta.img")
-        check(
-            oem and oem == sign.pubkey(STOCK / "boot.img") == sign.pubkey(STOCK / "recovery.img"),
-            "unexpected boot or recovery key",
-        )
-        (REPORT / "base.avbpubkey").write_bytes(oem)
-        for stem in ("vbmeta", "vbmeta_system"):
-            original = sign.parse(STOCK / (stem + ".img"))[1]
-            built = sign.parse(sign.S / (stem + ".img"))[1]
-            for field in ("flags", "rollback_index", "rollback_index_location"):
-                check(getattr(original, field) == getattr(built, field), "AVB mismatch: " + field)
-            expected = []
-            if stem == "vbmeta":
-                expected = [
-                    "--expected_chain_partition",
-                    "boot:3:../../06_reports/base.avbpubkey",
-                    "--expected_chain_partition",
-                    "recovery:1:../../06_reports/base.avbpubkey",
-                    "--expected_chain_partition",
-                    "vbmeta_system:2:../../06_reports/port.avbpubkey",
-                ]
-            sign.cmd("verify_image", "--image", stem + ".img", "--key", sign.KEY, *expected)
+        sign.main(plan)
     finally:
         sign.KEY.unlink(missing_ok=True)
-    import pack
-
-    sizes = profile["result"]
-    for part, (size, digest) in sizes.items():
-        f = sign.S / (part + ".img")
-        actual = pack.digest(f)
-        check(
-            f.stat().st_size == size and actual == digest,
-            f"logical image differs from approved profile: {part} {f.stat().st_size} {actual}",
-        )
-    outputs = {}
-    for slot in slots:
-        step("Building slot " + slot.upper() + " and checking all logical partitions")
-        report = pack.make(slot)
-        step("Writing and re-reading ZIP64 for slot " + slot.upper())
-        name = "pudding-Flyme12.7-EXPERIMENTAL-" + slot.upper() + ".zip"
-        outputs[name] = archive(slot, ROOT / "export" / name, pack.PKG, compressed)
-        check(
-            outputs[name]["members"][f"port_{slot}/super.img"] == report["sparse_sha256"],
-            "super changed",
-        )
-        (pack.PKG / f"port_{slot}/super.img").unlink()
-    (ROOT / "export" / "artifacts.json").write_text(json.dumps(outputs, indent=2))
-    (ROOT / "export" / "SHA256SUMS.txt").write_text(
-        "".join(meta["sha256"] + "  " + name + "\n" for name, meta in outputs.items())
+    out = ROOT / "export"
+    out.mkdir()
+    results = {}
+    for slot in report["slots"]:
+        step("Packing and reading back slot " + slot.upper())
+        pack.make(slot)
+        shutil.copyfile(REPORT / f"port_{slot}_lp.json", out / f"port_{slot}_lp.json")
+        image = pack.PKG / f"port_{slot}/super.img"
+        results.update(export_slot(report, slot, image, config["compressed"]))
+        image.unlink()
+    (out / "artifacts.json").write_text(json.dumps(results, indent=2))
+    if (REPORT / "product_changes.json").is_file():
+        shutil.copyfile(REPORT / "product_changes.json", out / "product_changes.json")
+    (out / "SHA256SUMS.txt").write_text(
+        "".join(meta["sha256"] + "  " + name + "\n" for name, meta in results.items())
+    )
+    report.pop("snapshot")
+    (out / "analysis.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8"
+    )
+    (out / "READ-FIRST.txt").write_text(
+        "EXPERIMENTAL. Do not flash. Offline checks do not establish bootability.\n"
+        "Shared super replaces both slot layouts. No automatic fallback. Back up the device, NV, radio and personal data.\n"
+        "Lite and custom ZIPs are image sets only. Inspect analysis.json and artifacts.json before use.\n"
+        "实验包暂勿刷入。请离机备份字库、基带和个人数据。切槽无法恢复共享 super。",
+        encoding="utf8",
     )
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], sys.argv[2] == "deflate")
+    config = json.loads(Path("request.json").read_text("utf8"))
+    if sys.argv[1] == "scan":
+        scan(config)
+    elif sys.argv[1] == "build":
+        compile_rom(config, json.loads(Path("review.json").read_text("utf8")))
+    else:
+        sys.exit("Unknown operation")

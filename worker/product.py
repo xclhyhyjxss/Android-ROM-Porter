@@ -1,52 +1,47 @@
 """Build board-specific product and empty Xiaomi overlay partition in an isolated tree."""
 
 import json
-import re
 import shutil
 import subprocess as sp
 import xml.etree.ElementTree as ET
 
 from super_lp import BIN, REPORT, ROOT, check, sha256
 
-P = ROOT / "04_tree/pudding"
-F = ROOT / "04_tree/flyme"
+P = ROOT / "target/meta"
+F = ROOT / "worktree"
 D = ROOT / "05_port"
 B = ROOT / "07_build/images"
 
 
-def props(file):
-    return dict(
-        line.split("=", 1)
-        for line in file.read_text(encoding="utf8").splitlines()
-        if re.match(r"^[\w.-]+=", line)
-    )
-
-
-def prepare():
+def prepare(target, has_mi_ext):
     (D / "config").mkdir(parents=True, exist_ok=True)
     B.mkdir(parents=True, exist_ok=True)
-    x = props(P / "odm_a/etc/build.prop")
-    xp = props(P / "product_a/etc/build.prop")
-    check(
-        x["ro.product.odm.device"] == "pudding" and xp["ro.sf.lcd_density"] == "520", "wrong target"
+    run(
+        "donor_product",
+        [
+            BIN / "extract.erofs.exe",
+            "-i",
+            "donor/images/product.img",
+            "-T6",
+            "-x",
+            "-o",
+            "worktree",
+        ],
     )
-    check(
-        props(F / "product/etc/build.prop")["ro.product.product.device"] == "Meizu22",
-        "wrong source",
-    )
+    check(not (F / "config/exception.log").exists(), "incomplete donor product extraction")
     dest = D / "product"
-    shutil.copytree(F / "product", dest, dirs_exist_ok=True)
-    new = {
-        "ro.product.product." + k: x["ro.product.odm." + k]
-        for k in ["device", "name", "brand", "model", "manufacturer"]
-    }
-    new["ro.sf.lcd_density"] = xp["ro.sf.lcd_density"]
+    shutil.copytree(F / "product", dest)
+    new = {"ro.product.product." + k: v for k, v in target["identity"].items() if v}
+    if target["density"]:
+        new["ro.sf.lcd_density"] = target["density"]
     prop = dest / "etc/build.prop"
+    if not prop.is_file():
+        prop = dest / "build.prop"
     text = prop.read_text(encoding="utf8").splitlines()
     keep = [
-        l
-        for l in text
-        if l.split("=", 1)[0]
+        line
+        for line in text
+        if line.split("=", 1)[0]
         not in [
             *new,
             "ro.product.cpu.bigcoremask",
@@ -55,14 +50,14 @@ def prepare():
             "persist.sys.disable_rescue",
         ]
     ]
-    keep += ["", "# Xiaomi 17 / pudding - board identity and display density"] + [
+    keep += ["", "# target board identity and display density"] + [
         k + "=" + v for k, v in new.items()
     ]
     prop.write_bytes(("\n".join(keep) + "\n").encode())
     dis = dest / "etc/displayconfig"
     dis.mkdir(exist_ok=True)
-    panel = sorted((P / "product_a/etc/displayconfig").glob("display_id_*.xml"))
-    check(len(panel) == 2, "panel set")
+    panel = sorted((P / "product/etc/displayconfig").glob("display_id_*.xml"))
+
     for file in panel:
         check(ET.parse(file).getroot().tag == "displayConfiguration", "display configuration")
         shutil.copyfile(file, dis / file.name)
@@ -71,13 +66,20 @@ def prepare():
         lines = (F / "config" / n).read_text("utf8").splitlines()
         for f in [dis, *sorted(dis.glob("display_id_*.xml"))]:
             path = f.relative_to(D).as_posix()
+            if any(line.split(" ")[0].lstrip("/").replace("\\.", ".") == path for line in lines):
+                continue
             if kind == "fs_config":
                 lines.append(path + " 0 0 " + ("0755" if f.is_dir() else "0644"))
             else:
                 lines.append("/" + path.replace(".", r"\.") + " u:object_r:system_file:s0")
         (D / "config" / n).write_bytes(("\n".join(lines) + "\n").encode())
+    (REPORT / "product_changes.json").write_text(
+        json.dumps({"properties": new, "panels": [p.name for p in panel]}, indent=2)
+    )
+    if not has_mi_ext:
+        return
     (D / "mi_ext/etc").mkdir(parents=True, exist_ok=True)
-    (D / "mi_ext/etc/build.prop").write_bytes(b"# pudding: no HyperOS app or framework overlays\n")
+    (D / "mi_ext/etc/build.prop").write_bytes(b"# Empty OEM overlay partition\n")
     cfg = """/ 0 0 0755
 mi_ext/ 0 0 0755
 mi_ext/etc 0 0 0755
@@ -86,9 +88,6 @@ mi_ext/etc/build.prop 0 0 0644
     (D / "config/mi_ext_fs_config").write_bytes(cfg.encode())
     (D / "config/mi_ext_file_contexts").write_bytes(
         b"/ u:object_r:system_file:s0\n/mi_ext(/.*)? u:object_r:system_file:s0\n"
-    )
-    (REPORT / "product_changes.json").write_text(
-        json.dumps({"properties": new, "panels": [p.name for p in panel]}, indent=2)
     )
 
 

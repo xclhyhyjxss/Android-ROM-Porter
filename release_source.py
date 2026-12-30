@@ -14,15 +14,20 @@ SOURCES = (
     "README.md",
     "README.zh-CN.md",
     "MAINTAINING.md",
+    "UPGRADE-v0.2.0.zh-CN.md",
     "THIRD_PARTY.md",
     "Launch.cmd",
-    "pudding.json",
+    "tools.json",
     "fetch_tools.py",
     "porter.py",
     "ui.py",
     "release_source.py",
     "test_porter.py",
+    "test_fixture.py",
     "worker/build.py",
+    "worker/inspect_rom.py",
+    "worker/exports.py",
+    "flash_package.py",
     "worker/super_lp.py",
     "worker/product.py",
     "worker/pack.py",
@@ -56,5 +61,5 @@ def package(root, output):
 
 
 if __name__ == "__main__":
-    path = ROOT.parent / "Android-ROM-Porter-v0.1.0-source.zip"
+    path = ROOT.parent / "Android-ROM-Porter-v0.2.0-source.zip"
     print(package(ROOT, path), path.name)

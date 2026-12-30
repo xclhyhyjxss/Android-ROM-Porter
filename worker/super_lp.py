@@ -1,4 +1,4 @@
-"""Inspect single-device Android sparse super images. No phone or disk device access."""
+"""Inspect single-device Android sparse or raw super images without device access."""
 
 import itertools
 import re
@@ -24,7 +24,13 @@ def parts(file, out=None, reference=None):
 
 
 def _read(f, file, out, reference):
+    if f.read(4) != b"\x3a\xff\x26\xed":
+        end = file.stat().st_size
+        check(12288 <= end <= 128 << 30 and end % 4096 == 0, "raw super size")
+        return _layout(f, end, [(0, end, 0)], out, reference)
+    f.seek(0)
     magic, v, _, fh, ch, bs, blocks, n, _ = unpack("<I4H4I", f.read(28))
+    check(n <= 2_000_000 and blocks * bs <= 128 << 30, "oversized sparse image")
     check((magic, v, fh, ch, bs) == (0xED26FF3A, 1, 28, 12, 4096), "sparse header")
     end = 0
     chunks = []
@@ -45,6 +51,10 @@ def _read(f, file, out, reference):
         end += length
     check(end == blocks * bs and f.tell() == file.stat().st_size, "length mismatch")
 
+    return _layout(f, end, chunks, out, reference)
+
+
+def _layout(f, end, chunks, out, reference):
     def stream(pos, size):
         for a, b, data in chunks:
             if b <= pos:
@@ -69,23 +79,29 @@ def _read(f, file, out, reference):
     check(g == read(8192, 4096) and at("<II", g) == (0x616C4467, 52), "geometry")
     check(sha256(g[:8] + bytes(32) + g[40:52]).digest() == g[8:40], "geometry sha")
     cap, slots, logical = at("<III", g, 40)
+    check(
+        1 <= slots <= 8 and 256 <= cap <= 4194304 and cap % 4096 == 0 and logical == 4096,
+        "unsupported geometry",
+    )
     meta = read(12288, cap)
     for i in range(1, 2 * slots):
         check(meta == read(12288 + cap * i, cap), "different metadata slot")
     major, minor, sz = at("<HHI", meta, 4)
     check(at("<I", meta)[0] == 0x414C5030 and major == 10 and sz in [128, 256], "header")
     check(sha256(meta[:12] + bytes(32) + meta[44:sz]).digest() == meta[12:44], "metadata sha")
+    check(at("<I", meta, 44)[0] <= cap - sz, "invalid table")
     tab = meta[sz : sz + at("<I", meta, 44)[0]]
     check(sha256(tab).digest() == meta[48:80], "table sha")
 
     def table(idx, fmt):
         start, num, stride = at("<III", meta, 80 + idx * 12)
-        check(stride == calcsize(fmt), "stride")
+        check(stride == calcsize(fmt) and start + num * stride <= len(tab), "stride")
         return [at(fmt, tab, start + j * stride) for j in range(num)]
 
     def name(n):
         s = n.split(b"\0")[0].decode("ascii")
         check(re.fullmatch("[a-zA-Z0-9_-]+", s), "name")
+        check(not Path(s).is_reserved(), "reserved name")
         return s
 
     ext = table(1, "<QIQI")
@@ -109,6 +125,7 @@ def _read(f, file, out, reference):
         "groups": groups,
         "partitions": {},
     }
+    check(align > 0 and first * 512 >= 12288 + slots * cap * 2, "device size or alignment")
     spans = []
     for lab, attr, start, count, grp in table(0, "<36s4I"):
         label = name(lab)

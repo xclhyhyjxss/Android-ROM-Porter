@@ -1,0 +1,8 @@
+{
+  "avbtool.py": "805729f5d50ebbf4075f4ceb96aaa6daf70fb4beee6085f471c764a6d08ec4e5",
+  "payload-dumper-go.exe": "da8b387b0685cbbcd72979bcd17162edcdcde26508cf0025e86ee632cf6b1870",
+  "lpmake.exe": "38cbdba545dcb413ade43313d3c529548877c04f2ee198a9e3d6aa59fc7d0510",
+  "mkfs.erofs.exe": "b44268d0b101f7647f10d5d7e30be963fb72b337f43c13a471b2aed986df46de",
+  "extract.erofs.exe": "f9304e562b69588b920c6cf9f52b3e8a9304eb92949aed80b039257a2aa53263",
+  "cygwin1.dll": "eca932d6541406dde46027c4a8a93168f1f87544f905372053775d78665ac21f"
+}

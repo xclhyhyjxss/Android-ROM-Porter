@@ -1,0 +1,746 @@
+"""Read actual stock partitions. Firmware is data; never execute bundled programs."""
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from super_lp import BIN, REPORT, ROOT, STOCK, check, parts
+
+FRAMEWORK = ("system", "product", "system_ext")
+BASE = (
+    "boot",
+    "init_boot",
+    "dtbo",
+    "vendor_boot",
+    "vendor_kernel_boot",
+    "pvmfw",
+    "recovery",
+    "countrycode",
+    "vbmeta",
+    "vbmeta_system",
+    "vbmeta_vendor",
+    "vendor_bootconfig",
+)
+DATA = {
+    "userdata",
+    "metadata",
+    "persist",
+    "frp",
+    "modemst1",
+    "modemst2",
+    "fsg",
+    "fsc",
+    "keystore",
+    "keymaster",
+    "misc",
+    "cache",
+    "devinfo",
+}
+RADIO = (
+    "NON-HLOS.bin",
+    "MODEM-FW.bin",
+    "modem.img",
+    "radio.img",
+    "BTFM.bin",
+    "dspso.bin",
+    "bluetooth.img",
+    "dsp.img",
+)
+GIB = 1 << 30
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def image_names():
+    return [n + ".img" for n in BASE] + list(RADIO) + ["anti_version.txt"]
+
+
+def step(msg):
+    print(">> " + msg, flush=True)
+
+
+def user_file(p):
+    check(
+        p.is_file() and not p.is_symlink() and p.resolve().parent == p.parent.resolve(),
+        "Invalid file: " + p.name,
+    )
+    return p
+
+
+def location(root):
+    if root.is_file():
+        root = root.parent
+    choices = []
+    for folder in [root, root / "images", *root.glob("*/images")]:
+        for name in ("super.img", "payload.bin", "system.img", "system_a.img", "system_b.img"):
+            if (folder / name).is_file():
+                choices.append((folder, name))
+                break
+    if not choices and any(
+        (root / n).is_file()
+        for n in ("system/system/build.prop", "system/build.prop", "build.prop")
+    ):
+        return root, "build.prop"
+    check(
+        len(choices) == 1,
+        "Select a single extracted ROM directory with super.img, payload.bin, system.img or system build.prop",
+    )
+    return choices[0]
+
+
+def read_layout(info):
+    active = {}
+    for name, part in info["partitions"].items():
+        if not part["size"]:
+            continue
+        base = re.sub("_[ab]$", "", name)
+        check(base not in active, "Both slots populated. Use a factory super without snapshots")
+        forbidden = DATA | {
+            "efs",
+            "nvram",
+            "nvdata",
+            "nvcfg",
+            "protect1",
+            "protect2",
+            "proinfo",
+            "imei",
+            "nv",
+            "modem",
+            "radio",
+            "super",
+            "frp",
+            "persistbak",
+        }
+        check(
+            base.lower() not in forbidden
+            and base.lower() not in BASE
+            and not base.lower().endswith("-cow"),
+            "Device data, snapshots or reserved name in super",
+        )
+        active[base] = name
+    return active
+
+
+def read_rom(root, role):
+    folder, name = location(root)
+    parent = ROOT / role
+    parent.mkdir()
+    out = parent / "images"
+    out.mkdir()
+    info = None
+    inputs = {}
+
+    def add(p):
+        user_file(p)
+        inputs[p.name] = digest(p)
+
+    def copy(p, dest):
+        add(p)
+        shutil.copyfile(p, dest)
+        check(inputs[p.name] == digest(dest), "Source changed during staging")
+
+    step(role + " / " + name)
+    if name == "build.prop":
+        for n in ("system", "vendor", "odm", "product", "system_ext"):
+            for sub in ("build.prop", "etc/build.prop", "system/build.prop"):
+                rel = Path(n) / sub
+                src = folder / rel
+                if not src.is_file():
+                    continue
+                check(
+                    src.resolve().is_relative_to(folder.resolve()),
+                    "Unexpected path for " + str(rel),
+                )
+                dest = parent / "meta" / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(user_file(src), dest)
+                inputs[rel.as_posix()] = digest(dest)
+        if not (parent / "meta/system").is_dir():
+            dest = parent / "meta/system/build.prop"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            copy(folder / "build.prop", dest)
+        return "properties", None, inputs
+    if name == "super.img":
+        src = folder / name
+        add(src)
+        info = parts(src, out)
+        active = read_layout(info)
+        for stem, label in active.items():
+            if stem != label:
+                (out / (label + ".img")).rename(out / (stem + ".img"))
+        kind = "super"
+    elif name == "payload.bin":
+        src = folder / name
+        add(src)
+        dumper = BIN / "payload-dumper-go.exe"
+        result = subprocess.check_output(
+            [dumper, "-l", "-m", src], text=True, encoding="utf8", errors="replace"
+        )
+        sizes = {n: int(v) * 1024 for n, v in re.findall(r"(?m)^([a-zA-Z0-9_]+):(\d+)\s*$", result)}
+        selected = [
+            k
+            for k in (*FRAMEWORK, "vendor", "odm", "vendor_dlkm", "vbmeta_system", "boot")
+            if k in sizes
+        ]
+        check("system" in selected, "Full OTA payload required")
+        required = sum(sizes[n] for n in selected)
+        check(required < shutil.disk_usage(ROOT).free - 2 * GIB, "Insufficient space for payload")
+        step(role + " / extracting " + ", ".join(selected))
+        subprocess.run(
+            [dumper, "-q", "-c", "6", "-p", ",".join(selected), "-o", out, src], check=True
+        )
+        kind = "payload"
+    else:
+        suffix = name[len("system") : -4]
+        for n in (*FRAMEWORK, "vendor", "odm", "vendor_dlkm", "vbmeta_system", "boot"):
+            src = folder / (n + suffix + ".img")
+            if src.is_file():
+                copy(src, out / (n + ".img"))
+        kind = "loose"
+    if role == "target":
+        for n in image_names():
+            if (folder / n).is_file():
+                copy(folder / n, STOCK / n)
+    elif not (out / "vbmeta_system.img").exists() and (folder / "vbmeta_system.img").exists():
+        copy(folder / "vbmeta_system.img", out / "vbmeta_system.img")
+    check((out / "system.img").is_file(), "Missing system partition")
+    return kind, info, inputs
+
+
+def read_fs(file, tree, relpaths):
+    """Extract selected metadata only. EROFS uses partition name as top-level."""
+    if not file.exists():
+        return "absent"
+    part = file.stem
+    with file.open("rb") as h:
+        h.seek(1024)
+        magic = h.read(64)
+    if magic[:4] == b"\xe2\xe1\xf5\xe0":
+        for rel in relpaths:
+            (tree / part / rel).parent.mkdir(exist_ok=True, parents=True)
+            subprocess.run(
+                [
+                    BIN / "extract.erofs.exe",
+                    "-i",
+                    file.relative_to(ROOT).as_posix(),
+                    "-X",
+                    "/" + rel,
+                    "-r",
+                    "-f",
+                    "-o",
+                    tree.relative_to(ROOT).as_posix(),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        return "erofs"
+    if magic[56:58] == b"\x53\xef":
+        seven = Path(r"C:\Program Files\7-Zip\7z.exe")
+        if seven.exists():
+            dest = tree / part
+            dest.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [seven, "x", "-text", "-y", "-o" + str(dest), str(file), *relpaths],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        return "ext4"
+    return "unknown"
+
+
+def properties(path):
+    if not path.is_file():
+        return {}
+    user_file(path)
+    return dict(
+        line.split("=", 1)
+        for line in path.read_text("utf8", errors="replace").splitlines()
+        if re.match(r"^[\w.-]+=", line)
+    )
+
+
+def services(path):
+    names = set()
+    for f in path.rglob("*service_contexts"):
+        if f.is_file():
+            names.update(
+                s.split()[0]
+                for s in f.read_text("utf8", errors="replace").splitlines()
+                if s.strip() and not s.lstrip().startswith("#")
+            )
+    return names
+
+
+def xml(path):
+    check(path.stat().st_size < 16 << 20, "Oversized VINTF document")
+    return ET.parse(path).getroot()
+
+
+def hardware(tree, platform):
+    base = tree / "vendor/etc/vintf"
+    main = [base / "manifest.xml", base / f"manifest_{platform}.xml"]
+    candidates = [p for p in main if p.is_file()]
+    if not candidates:
+        other = list(base.glob("manifest_*.xml"))
+        if len(other) == 1:
+            candidates = other
+    manifests = (
+        candidates
+        + list((base / "manifest").glob("*.xml"))
+        + list((tree / "odm/etc/vintf").rglob("*.xml"))
+    )
+    hals = set()
+    levels = set()
+    for f in manifests:
+        doc = xml(f)
+        if doc.tag != "manifest":
+            continue
+        if doc.get("target-level"):
+            levels.add(doc.get("target-level"))
+        hals.update(h.text for h in doc.findall("hal/name") if h.text)
+    return sorted(levels), sorted(hals)
+
+
+def kernel_version(path):
+    if path.is_file():
+        with path.open("rb") as f:
+            data = f.read(64 << 20)
+        match = re.search(rb"Linux version (\d+\.\d+\.\d+)", data)
+        if match:
+            return match[1].decode("ascii")
+    return ""
+
+
+def collect(role):
+    parent = ROOT / role
+    images = parent / "images"
+    tree = parent / "meta"
+    files = {
+        "system": [
+            "system/build.prop",
+            "build.prop",
+            "system/etc/vintf",
+            "system/etc/selinux",
+            "etc/vintf",
+            "etc/selinux",
+        ],
+        "vendor": ["build.prop", "etc/build.prop", "etc/selinux", "etc/vintf"],
+        "product": ["etc/build.prop", "build.prop", "etc/vintf", "etc/displayconfig"],
+        "odm": ["etc/build.prop", "build.prop", "etc/vintf", "etc/selinux"],
+        "system_ext": ["etc/build.prop", "etc/selinux", "etc/vintf"],
+    }
+    fs = {part: read_fs(images / (part + ".img"), tree, paths) for part, paths in files.items()}
+    if fs["system"] == "absent" and (tree / "system").is_dir():
+        fs["system"] = "build.prop"
+    return metadata(tree, fs, STOCK / "boot.img" if role == "target" else images / "boot.img")
+
+
+def metadata(tree, fs, boot):
+    props = {}
+    for n in ("system", "odm", "vendor", "product", "system_ext"):
+        current = {}
+        for p in ("system/build.prop", "build.prop", "etc/build.prop"):
+            current.update(properties(tree / n / p))
+        props[n] = current
+    sys = props["system"]
+    ven = props["vendor"]
+
+    def first(pairs):
+        return next((props[p].get(k) for p, k in pairs if props[p].get(k)), "")
+
+    def field(k):
+        return first(
+            [(p, f"ro.product.{p}.{k}") for p in ("odm", "product", "vendor", "system")]
+            + [("system", "ro.product." + k)]
+        )
+
+    sdk = first([("system", "ro.system.build.version.sdk"), ("system", "ro.build.version.sdk")])
+    release = first(
+        [("system", "ro.system.build.version.release"), ("system", "ro.build.version.release")]
+    )
+    abi = first(
+        [
+            ("system", "ro.system.product.cpu.abilist"),
+            ("system", "ro.product.cpu.abilist"),
+            ("system", "ro.product.cpu.abi"),
+        ]
+    )
+    hw = first([("odm", "ro.odm.product.cpu.abilist"), ("vendor", "ro.vendor.product.cpu.abilist")])
+    platform = ven.get("ro.board.platform", "")
+    check(re.fullmatch("[A-Za-z0-9_.-]*", platform), "Unexpected board identifier")
+    levels, hals = hardware(tree, platform)
+    se = tree / "vendor/etc/selinux/plat_sepolicy_vers.txt"
+    layers = {p: prop.get(f"ro.{p}.build.version.sdk", "") for p, prop in props.items()}
+    return dict(
+        device=field("device"),
+        model=field("model"),
+        release=release,
+        sdk=sdk,
+        abi=abi,
+        hardware_abi=hw,
+        incremental=first(
+            [
+                ("odm", "ro.odm.build.version.incremental"),
+                ("vendor", "ro.vendor.build.version.incremental"),
+                ("system", "ro.build.version.incremental"),
+            ]
+        ),
+        vendor_sdk=ven.get("ro.vendor.build.version.sdk", ""),
+        platform=platform,
+        layer_sdks=layers,
+        patch=sys.get("ro.build.version.security_patch", ""),
+        formats=fs,
+        levels=levels,
+        hals=hals,
+        policy=se.read_text().strip() if se.exists() else "",
+        kernel=kernel_version(boot),
+        identity={k: field(k) for k in ("device", "brand", "name", "model", "manufacturer")},
+        density=props["product"].get("ro.sf.lcd_density", ""),
+        fingerprint=first(
+            [("system", "ro.system.build.fingerprint"), ("system", "ro.build.fingerprint")]
+        ),
+    )
+
+
+def prepare(config):
+    REPORT.mkdir(exist_ok=True)
+    STOCK.mkdir(exist_ok=True)
+    (ROOT / "09_logs").mkdir(exist_ok=True)
+    data = {}
+    for role in ("target", "donor"):
+        kind, layout, hashes = read_rom(Path(config[role]), role)
+        step(role + " / reading build.prop, VINTF, SELinux")
+        obj = collect(role)
+        obj.update(kind=kind, hashes=hashes)
+        data[role] = obj
+        if role == "target" and layout:
+            (REPORT / "layout.json").write_text(json.dumps(layout))
+    (REPORT / "probe.json").write_text(json.dumps(data, indent=2), encoding="utf8")
+
+
+def aidl_summary(tree, levels):
+    matrices = []
+    for f in (tree / "system").rglob("compatibility_matrix*.xml"):
+        doc = xml(f)
+        if doc.tag == "compatibility-matrix" and doc.get("type") == "framework":
+            matrices.append(doc)
+    available = sorted({m.get("level") for m in matrices if m.get("level")})
+    selected = [m for m in matrices if m.get("level") in levels or not m.get("level")]
+    requested = {
+        h.findtext("name")
+        for m in selected
+        for h in m.findall("hal")
+        if h.get("optional") != "true"
+    }
+    kernels = {k.get("version") for m in selected for k in m.findall("kernel")}
+    return available, sorted(filter(None, requested)), sorted(filter(None, kernels))
+
+
+def capacity(layout, planned, slot=None):
+    end = layout["first_sector"] * 512
+    align = layout["alignment"]
+    usage = {}
+    active = (
+        read_layout(layout)
+        if slot is None
+        else {n[:-2]: n for n in layout["partitions"] if n.endswith("_" + slot)}
+    )
+    for n, label in active.items():
+        group = layout["partitions"][label]["group"]
+        usage[group] = usage.get(group, 0) + planned[n]
+        end = (end + align - 1) // align * align + planned[n]
+    fits = end <= layout["bytes"] and all(
+        not g["max_bytes"] or usage.get(g["name"], 0) <= g["max_bytes"] for g in layout["groups"]
+    )
+    return fits, end
+
+
+def compatibility(a, b, add):
+    def valid(item):
+        return bool(re.fullmatch(r"[1-9][0-9]{0,3}", item["sdk"]))
+
+    for role, item in [("Target", a), ("Donor", b)]:
+        val = f"{item['device'] or '?'} · Android {item['release'] or '?'} / API {item['sdk'] or '?'} · {item['abi'] or '?'}"
+        add("pass" if valid(item) and item["abi"] else "block", role, val)
+        add(
+            "warn" if item["vendor_sdk"] and item["vendor_sdk"] != item["sdk"] else "info",
+            role + " HW",
+            f"{item['platform'] or '?'} · vendor API {item['vendor_sdk'] or '?'} · kernel {item['kernel'] or '?'} · {item['formats']['system']}",
+        )
+    compatible = valid(a) and a["sdk"] == b["sdk"]
+    add(
+        "pass" if compatible else "block",
+        "Android",
+        "Matching system API" if compatible else "Missing or different system API",
+        "双方系统 API 一致" if compatible else "系统 API 缺失或不同，停止自动构建",
+    )
+    abi = (a["hardware_abi"] or a["abi"]).split(",")[0]
+    compatible = bool(abi and abi == b["abi"].split(",")[0] and abi in a["abi"].split(","))
+    add("pass" if compatible else "block", "CPU ABI", f"{abi or '?'} → {b['abi'] or '?'}")
+    if not a["release"] or not b["release"]:
+        add(
+            "warn",
+            "Release",
+            "Missing release label. Comparison uses API levels.",
+            "系统版本标签缺失，按 API 等级判断。",
+        )
+    elif a["release"] != b["release"]:
+        majors = [re.match(r"^(\d+)", obj["release"]) for obj in (a, b)]
+        if all(majors) and majors[0][1] != majors[1][1]:
+            add(
+                "block",
+                "Release",
+                "Conflicting Android major versions.",
+                "安卓主版本冲突，停止自动构建。",
+            )
+        else:
+            add(
+                "warn",
+                "Release",
+                "Release labels differ. Review minor versions.",
+                "系统版本标签不同，需复核次版本。",
+            )
+    for obj in [a, b]:
+        if any(
+            val and val != obj["sdk"]
+            for n, val in obj["layer_sdks"].items()
+            if n in ("product", "system_ext")
+        ):
+            add("warn", "Layer SDK", str(obj["layer_sdks"]))
+
+
+def evaluate(config):
+    data = json.loads((REPORT / "probe.json").read_text("utf8"))
+    a, b = data["target"], data["donor"]
+    t, d = ROOT / "target", ROOT / "donor"
+    findings = []
+
+    def add(level, key, en, zh=None):
+        findings.append([level, key, en, zh or en])
+
+    compatibility(a, b, add)
+    if "properties" in (a["kind"], b["kind"]):
+        add(
+            "block",
+            "Images",
+            "Properties only. Actual images required for generation.",
+            "仅提供了属性文件，生成时还需要实际镜像。",
+        )
+    levels, requested, kernels = aidl_summary(d / "meta", a["levels"])
+    present = bool(a["levels"] and set(a["levels"]) <= set(levels))
+    add(
+        "info" if present else "risk",
+        "VINTF",
+        f"FCM {a['levels']} · donor/vendor {b['levels']} · matrices {levels}",
+    )
+    missing = sorted(set(requested) - set(a["hals"]))
+    add(
+        "warn" if missing else "unknown",
+        "HAL",
+        f"{len(missing)} names to review / {len(requested)} matrix entries. No runtime verification.",
+        f"{len(requested)} 个矩阵名称中有 {len(missing)} 个未在目标清单找到。未验证运行状态。",
+    )
+    version = a["kernel"]
+    plausible = any(
+        version.split(".")[:2] == k.split(".")[:2]
+        and int(version.split(".")[2]) >= int(k.split(".")[2])
+        for k in kernels
+        if version and re.fullmatch(r"\d+\.\d+\.\d+", k)
+    )
+    add(
+        ("info" if plausible else "risk") if version and kernels else "unknown",
+        "Kernel",
+        f"{version or '?'} · matrix {kernels or '?'}",
+    )
+    mappings = {p.stem for p in (d / "meta/system").rglob("mapping/*.cil")}
+    add(
+        "warn" if a["policy"] in mappings else "risk",
+        "SELinux",
+        f"vendor {a['policy'] or '?'} / {b['policy'] or '?'} · mapping {a['policy'] in mappings}",
+    )
+    hw = services(t / "meta/vendor") | services(t / "meta/odm")
+    absent = sorted(
+        services(d / "meta/vendor")
+        - hw
+        - services(d / "meta/system")
+        - services(d / "meta/system_ext")
+    )
+    if absent:
+        add(
+            "risk" if "realitytap" in absent else "warn",
+            "Services",
+            f"{len(absent)} donor-only labels · "
+            + ", ".join(sorted(absent, key=lambda n: n != "realitytap")[:4]),
+            f"{len(absent)} 个供体独有的服务标签 · "
+            + ", ".join(sorted(absent, key=lambda n: n != "realitytap")[:4]),
+        )
+    add(
+        "risk",
+        "Device",
+        "Offline only. Test key, boot, snapshots and root unverified. Do not flash.",
+        "仅供离线研究。测试签名、启动、快照与 root 未实机验证，请勿刷入。",
+    )
+    lpfile = REPORT / "layout.json"
+    plan = {}
+    layout = json.loads(lpfile.read_text()) if lpfile.exists() else None
+    available = {p.stem for p in (t / "images").glob("*.img") if p.stem not in DATA}
+    donor = {p.stem for p in (d / "images").glob("*.img")}
+    if layout:
+        active = read_layout(layout)
+        available = set(active)
+        paired = all(
+            n + "_a" in layout["partitions"] and n + "_b" in layout["partitions"] for n in active
+        )
+        if (
+            not paired
+            or layout["alignment_offset"]
+            or any(p["attr"] != 1 for p in layout["partitions"].values())
+            or len(layout["partitions"]) != 2 * len(active)
+        ):
+            add(
+                "block",
+                "Layout",
+                "Only read-only paired A/B dynamic partitions with zero alignment offset are supported.",
+                "仅支持零对齐偏移的只读 A/B 成对动态分区。",
+            )
+        if "mi_ext" in active and "product" not in active:
+            add("block", "Layout", "mi_ext requires product")
+        for extra in sorted(set(FRAMEWORK).intersection(donor) - set(active)):
+            add(
+                "block",
+                "Layout",
+                "No target partition for donor " + extra,
+                "目标布局无法容纳供体分区 " + extra,
+            )
+        for n in active:
+            src = "donor" if n in FRAMEWORK else "target"
+            path = ROOT / src / "images" / (n + ".img")
+            if not path.is_file():
+                add("block", "Missing", src + "/" + n + ".img")
+                continue
+            plan[n] = dict(source=src, bytes=path.stat().st_size)
+        if paired and len(plan) == len(active) and len(layout["partitions"]) == 2 * len(active):
+            estimates = [
+                capacity(layout, {n: r["bytes"] for n, r in plan.items()}, slot)
+                for slot in config["slots"]
+            ]
+            fits = all(ok for ok, _ in estimates)
+            used = max(size for _, size in estimates)
+            add(
+                "info" if fits else "warn",
+                "Layout",
+                f"{used / GIB:.2f} / {layout['bytes'] / GIB:.2f} GiB · LP {layout['version']} · pre-repack estimate",
+                f"{used / GIB:.2f} / {layout['bytes'] / GIB:.2f} GiB · LP {layout['version']} · 重打包前估算，成品将再次检查",
+            )
+            if not fits and "product" not in plan:
+                add("block", "Capacity", "Insufficient super capacity", "目标 super 容量不足")
+    else:
+        add(
+            "block",
+            "Layout",
+            "Select an extracted target factory folder with super.img. OTA or loose targets are inspection-only.",
+            "目标机需要原厂 super.img。OTA 或散装分区作为目标时仅支持分析。",
+        )
+    required = ["boot", "vbmeta", "vbmeta_system"]
+    missing_boot = [n for n in required if not (STOCK / (n + ".img")).is_file()]
+    if missing_boot:
+        add("block", "Boot set", "Missing target / 缺少目标文件 " + ", ".join(missing_boot))
+    if not missing_boot and layout:
+        try:
+            import sign
+
+            sign.validate_inputs(list(plan))
+            add(
+                "info",
+                "AVB",
+                "AVB chain topology supported. Output will be re-verified.",
+                "支持此 AVB 链结构，构建后重新验签。",
+            )
+        except Exception as exc:
+            add("block", "AVB", str(exc))
+    if (
+        not a["device"]
+        or not re.fullmatch(r"[a-zA-Z0-9_.-]+", a["device"])
+        or a["device"] in ("generic", "unknown", ".", "..")
+    ):
+        add("block", "Identity", "Cannot establish target product", "无法确定目标机设备代号")
+    if "product" in available and b["formats"]["product"] != "erofs":
+        add(
+            "block",
+            "product",
+            "An EROFS donor product partition is required for adaptation.",
+            "适配需要供体 product 为 EROFS 格式。",
+        )
+    if a["platform"] and b["platform"] and a["platform"] != b["platform"]:
+        add(
+            "warn",
+            "Board",
+            "SoC differs. Keep target drivers and boot images.",
+            "平台不同，保留目标机驱动和启动链。",
+        )
+    options = sorted(
+        available
+        | {"super", "vbmeta", "vbmeta_system"}
+        | {n for n in BASE if (STOCK / (n + ".img")).is_file()}
+    )
+    modes = config["modes"]
+    selected = config["custom"]
+    if "custom" in modes and (not selected or not set(selected) <= set(options)):
+        add(
+            "block",
+            "Custom",
+            "Select available partitions only: " + ", ".join(options),
+            "请选择有效分区：" + ", ".join(options),
+        )
+    if "full" in modes:
+        add(
+            "warn",
+            "Fastboot",
+            "Full OS includes stock boot and init_boot if present. Root can be lost. No lock or wipe.",
+            "完整系统包包含目标原厂启动链，可能失去 root。不会回锁或清数据。",
+        )
+    budget = 8 * GIB
+    if layout:
+        base = layout["bytes"]
+        budget += base * 2
+        for mode in modes:
+            if mode == "custom":
+                size = sum(
+                    base if n == "super" else plan.get(n, {}).get("bytes", 0) for n in selected
+                )
+            else:
+                size = base
+            budget += (size + sum(p.stat().st_size for p in STOCK.iterdir())) * len(config["slots"])
+    free = shutil.disk_usage(ROOT).free
+    add(
+        "pass" if free >= budget else "block",
+        "Storage",
+        f"{free / GIB:.1f} GiB free · {budget / GIB:.1f} GiB reserved",
+        f"剩余 {free / GIB:.1f} GiB · 预留 {budget / GIB:.1f} GiB",
+    )
+    return dict(
+        version="0.2.0",
+        slots=config["slots"],
+        modes=modes,
+        custom=selected,
+        checks=findings,
+        plan=plan,
+        options=options,
+        device_ready=False,
+        can_build=not any(c[0] == "block" for c in findings),
+        inputs=data,
+        hal_names_to_review=missing,
+        donor_only_services=absent,
+        framework_levels=levels,
+        kernel_matrix=kernels,
+    )
