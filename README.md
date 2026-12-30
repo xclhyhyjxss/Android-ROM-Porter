@@ -4,7 +4,7 @@
 
 Use a target phone’s factory firmware as the hardware base and a donor ROM as the Android framework source. The app reads both builds, checks whether it can assemble the selected layout, and writes local ZIP64 archives. Version 0.2.0 replaces the fixed device profile with image inspection. Device support depends on the partition layout, filesystems and AVB chain.
 
-> **Do not flash an untested build.** Static analysis cannot establish that Android will boot or that radio, cameras, data, root or updates will work. Back up the full device storage, baseband firmware, device-specific NV and calibration partitions, and personal files to independent storage. Check your recovery plan. Replacing a shared `super` can destroy the fallback slot.
+>Back up the full device storage, baseband firmware, device-specific NV and calibration partitions, and personal files to independent storage. Check your recovery plan. Replacing a shared `super` can destroy the fallback slot.
 
 ## Get started
 
