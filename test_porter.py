@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +13,7 @@ from unittest.mock import Mock, patch
 import flash_package as flash
 import porter
 import release_source
+from integrity import IntegrityError, verify_startup
 
 sys.path.insert(0, str(porter.APP / "worker"))
 import exports
@@ -233,6 +236,89 @@ class SessionTests(Workspace):
             release_source.package(porter.APP, self.root / "b.zip")
 
 
+class StartupIntegrity(Workspace):
+    protected = ("ui.py", "porter.py", "integrity.py", "startup.sig", "README.md", "README.zh-CN.md")
+
+    def setUp(self):
+        super().setUp()
+        for name in self.protected:
+            shutil.copyfile(porter.APP / name, self.root / name)
+
+    def test_newlines_and_documentation_edits(self):
+        for name in self.protected:
+            file = self.root / name
+            text = file.read_text("utf8")
+            if name.endswith(".md"):
+                text += "\nMore documentation.\n"
+            file.write_bytes(text.replace("\n", "\r\n").encode("utf8"))
+        self.assertEqual(verify_startup(self.root), verify_startup(porter.APP))
+
+    def test_tampering_fails_before_launch(self):
+        for name in self.protected:
+            with self.subTest(name=name):
+                file = self.root / name
+                original = file.read_bytes()
+                text = file.read_text("utf8")
+                file.unlink()
+                with self.assertRaises(IntegrityError):
+                    verify_startup(self.root)
+                if name.endswith(".md"):
+                    block = text.split("\n\n")[1]
+                    changes = [
+                        text.replace(block, ""),
+                        text.replace(block, "<!--\n" + block + "\n-->"),
+                        text.replace(block, block[:-1] + "!"),
+                        text.replace("](https://", "](http://", 1),
+                    ]
+                elif name == "ui.py":
+                    changes = [text.replace("self.watermark.pack(", "self.watermark.pack_forget(")]
+                elif name == "porter.py":
+                    changes = [text.replace("STARTUP_NOTICE = verify_startup(APP)", 'STARTUP_NOTICE = ""')]
+                elif name == "integrity.py":
+                    changes = [text + "\n# changed\n"]
+                else:
+                    changes = ["invalid", "AA" + text[2:]]
+                for change in changes:
+                    file.write_bytes(change.encode("utf8"))
+                    with self.assertRaises(IntegrityError):
+                        verify_startup(self.root)
+                file.write_bytes(original)
+
+    def test_same_edit_in_both_documents_stops_scan_build_and_packaging(self):
+        for name in ("README.md", "README.zh-CN.md"):
+            file = self.root / name
+            text = file.read_text("utf8")
+            block = text.split("\n\n")[1]
+            file.write_text(text.replace(block, block[:-1] + "!"), encoding="utf8")
+        session = porter.Session(self.config())
+        with patch.object(porter, "APP", self.root), patch.object(session, "_run") as run:
+            with self.assertRaises(IntegrityError):
+                session.analyze()
+            session.folder = tempfile.TemporaryDirectory(dir=self.folders[-1])
+            session.report = {"can_build": True}
+            with self.assertRaises(IntegrityError):
+                session.build(dict.fromkeys(porter.CONSENT, True))
+            self.assertIsNone(session.folder)
+            run.assert_not_called()
+        with self.assertRaises(IntegrityError):
+            release_source.package(self.root, self.root / "changed.zip")
+        self.assertFalse((self.root / "changed.zip").exists())
+
+    def test_both_launch_modes_exit_if_notice_removed(self):
+        shutil.copyfile(porter.APP / "tools.json", self.root / "tools.json")
+        (self.root / "README.zh-CN.md").unlink()
+        for args in ([], ["--zh", "a", "b", "c", "d"]):
+            result = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(self.root / "ui.py"), *args],
+                cwd=self.folders[0],
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("完整性校验失败", result.stderr.decode("utf8"))
+            self.assertNotIn(b"Traceback", result.stderr)
+
+
 class Installer(Workspace):
     def setUp(self):
         super().setUp()
@@ -362,14 +448,38 @@ class Interface(unittest.TestCase):
         self.assertTrue(scan.winfo_ismapped())
         self.assertGreaterEqual(scan.winfo_height(), scan.winfo_reqheight())
         self.assertEqual(app.start["state"], "disabled")
-        app.toggle()
+        notice = app.watermark["text"]
+        block = (porter.APP / "README.md").read_text("utf8").split("\n\n")[1]
+        first, _, second = block.splitlines()
+        url, caption = first[3:].split("](")
+        self.assertEqual(notice, url + caption.removeprefix(url + ")") + "\n" + second[2:])
+        for language in (True, False):
+            if app.zh != language:
+                app.toggle()
+                root.update()
+            self.assertTrue(app.watermark.winfo_ismapped())
+            self.assertEqual(app.watermark["text"], notice)
+            self.assertGreaterEqual(app.watermark.winfo_height(), app.watermark.winfo_reqheight())
+            self.assertGreaterEqual(app.watermark.winfo_width(), app.watermark.winfo_reqwidth())
+            self.assertLessEqual(
+                app.watermark.winfo_rootx() + app.watermark.winfo_width(), app.save.winfo_rootx()
+            )
+        app.busy = True
+        app.render()
+        root.update()
+        self.assertFalse(app.watermark.winfo_ismapped())
+        app.busy = False
         app.session = Mock()
         old = app.session
         app.report = {"can_build": True, "checks": []}
         app.render()
+        root.update()
+        self.assertFalse(app.watermark.winfo_ismapped())
         self.assertEqual(app.start["state"], "normal")
         app.mode.set("custom")
         old.close.assert_called_once()
+        root.update()
+        self.assertTrue(app.watermark.winfo_ismapped())
         self.assertEqual(app.start["state"], "disabled")
         app.choose()
         root.update()

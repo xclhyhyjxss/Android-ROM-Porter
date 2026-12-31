@@ -9,7 +9,14 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-import porter
+from integrity import IntegrityError, verify_startup
+
+try:
+    import porter
+except IntegrityError as exc:
+    if __name__ == "__main__":
+        sys.exit(str(exc))
+    raise
 
 NAVY, INK, MUTED, TEAL = "#132b39", "#182f40", "#465f71", "#006f62"
 BG, WHITE, LINE, RED = "#edf2f5", "#ffffff", "#d9e3e9", "#ad3323"
@@ -261,8 +268,12 @@ class Window:
         self.start.pack(side="right", padx=(0, 22), pady=14)
         self.save = button(foot, tr("Save report", "导出报告"), self.export)
         self.save.pack(side="right", padx=10)
-        self.status = label(foot, "", 10, MUTED, wraplength=600, justify="left")
-        self.status.pack(side="left", fill="x", expand=True, padx=20)
+        info = box(foot)
+        info.pack(side="left", fill="x", expand=True, padx=20, pady=4)
+        self.status = label(info, "", 10, MUTED, wraplength=600, justify="left")
+        self.status.pack(fill="x")
+        self.watermark = label(info, porter.STARTUP_NOTICE, 9, TEAL, justify="left")
+        info.bind("<Configure>", lambda e: self.watermark.config(wraplength=max(100, e.width - 8)))
         main = box(self.root, BG)
         main.pack(fill="both", expand=True, padx=18, pady=10)
         left = box(main, width=384)
@@ -506,6 +517,10 @@ class Window:
 
     def render(self):
         tr = self.tr
+        if self.busy or self.report is not None:
+            self.watermark.pack_forget()
+        else:
+            self.watermark.pack(anchor="w")
         for w in self.listing.winfo_children():
             w.destroy()
         ok = self.report and self.report["can_build"] and self.session is not None
@@ -702,5 +717,13 @@ class Window:
 if __name__ == "__main__":
     root = tk.Tk()
     defaults = sys.argv[2:6] if len(sys.argv) == 6 else None
-    Window(root, "--zh" in sys.argv, defaults)
+    app = Window(root, "--zh" in sys.argv, defaults)
+    # Check the actual label before the event loop accepts any input.
+    try:
+        expected = verify_startup(Path(__file__).resolve().parent)
+        if not app.watermark.winfo_manager() or app.watermark["text"] != expected:
+            raise IntegrityError("完整性校验失败，请从官方仓库重新获取完整源码。")
+    except IntegrityError as exc:
+        root.destroy()
+        sys.exit(str(exc))
     root.mainloop()

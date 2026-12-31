@@ -11,7 +11,9 @@
 
 ## Verification
 
-Run on an interactive Windows x64 desktop with Python 3.10 or 3.11. The first suite uses the standard library including Tk. The second requires Git for Windows and the six pinned dependencies in the adjacent `tools` folder.
+Run on an interactive Windows x64 desktop with Python 3.10 or 3.11, Tk and Git for Windows in its default location. Startup, both suites and source packaging use the bundled OpenSSL for offline verification. The second suite also requires the six pinned dependencies in the adjacent `tools` folder.
+
+Keep `startup.sig` with its matching `ui.py`, `porter.py`, `integrity.py` and both README files. The ECDSA P-256 signature covers the SHA-256 digests of the three Python files and the shared notice immediately below each README heading. Line endings are normalized. Changes to these signed components require a fresh signature from the maintainer. Other documentation edits do not require signing. Only public verification material belongs in the repository.
 
 ```powershell
 py -3 -B -X utf8 test_porter.py

@@ -6,6 +6,8 @@ import zipfile
 from hashlib import sha256
 from pathlib import Path
 
+from integrity import verify_startup
+
 ROOT = Path(__file__).resolve().parent
 PREFIX = "Android-ROM-Porter"
 SOURCES = (
@@ -21,6 +23,8 @@ SOURCES = (
     "fetch_tools.py",
     "porter.py",
     "ui.py",
+    "integrity.py",
+    "startup.sig",
     "release_source.py",
     "test_porter.py",
     "test_fixture.py",
@@ -36,6 +40,7 @@ SOURCES = (
 
 
 def package(root, output):
+    verify_startup(root)
     with tempfile.TemporaryDirectory(dir=output.parent) as stage:
         archive = Path(stage) / "src.zip"
         with zipfile.ZipFile(archive, "x") as z:

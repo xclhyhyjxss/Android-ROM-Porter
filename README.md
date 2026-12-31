@@ -1,5 +1,9 @@
 # Android ROM Porter
 
+> [https://github.com/xclhyhyjxss/Android-ROM-Porter](https://github.com/xclhyhyjxss/Android-ROM-Porter) 关注塔菲谢谢喵><
+>
+> 本项目永久免费开源，如有倒卖，请联系作者喵
+
 **v0.2.0 · Windows x64 · Offline research tool · [简体中文](README.zh-CN.md)**
 
 Use a target phone’s factory firmware as the hardware base and a donor ROM as the Android framework source. The app reads both builds, checks whether it can assemble the selected layout, and writes local ZIP64 archives. Version 0.2.0 replaces the fixed device profile with image inspection. Device support depends on the partition layout, filesystems and AVB chain.

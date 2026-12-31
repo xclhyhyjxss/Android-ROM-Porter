@@ -13,7 +13,10 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+from integrity import verify_startup
+
 APP = Path(__file__).resolve().parent
+STARTUP_NOTICE = verify_startup(APP)
 PIN = json.loads((APP / "tools.json").read_text("utf8"))
 MODES = ("full", "lite", "custom")
 CONSENT = ("firmware_rights", "full_backup", "radio_backup", "recovery", "experimental")
@@ -140,6 +143,7 @@ class Session:
 
     def analyze(self, notify=print):
         self.close()
+        verify_startup(APP)
         cfg = self.cfg
         output = Path(cfg["output"])
         tools = Path(cfg["tools"])
@@ -173,6 +177,7 @@ class Session:
         if not self.folder or not self.report or not self.report["can_build"]:
             raise ValueError("Analyze first / 请先完成兼容性检查")
         try:
+            verify_startup(APP)
             if self.seal != (sha(self.work / "request.json"), sha(self.work / "review.json")):
                 raise ValueError("Report or request changed")
             if json.loads((self.work / "request.json").read_text("utf8")) != self.cfg:

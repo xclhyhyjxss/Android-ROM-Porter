@@ -1,5 +1,9 @@
 # Android ROM Porter v0.2.0
 
+> [https://github.com/xclhyhyjxss/Android-ROM-Porter](https://github.com/xclhyhyjxss/Android-ROM-Porter) 关注塔菲谢谢喵><
+>
+> 本项目永久免费开源，如有倒卖，请联系作者喵
+
 **Windows x64 离线实验工具** · [升级说明](UPGRADE-v0.2.0.zh-CN.md) · [English](README.md)
 
 用目标机原厂固件提供分区布局、驱动和启动链，用另一份安卓固件提供系统框架。程序实际读取两份固件，先判断能否构建，再按所选槽位生成 ZIP。机型名称和安卓版本均不再绑定固定组合。
