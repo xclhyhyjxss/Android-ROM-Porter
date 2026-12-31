@@ -22,7 +22,7 @@ except IntegrityError as exc:
 NAVY, INK, MUTED, TEAL = "#132b39", "#182f40", "#465f71", "#006f62"
 BG, WHITE, LINE, RED = "#edf2f5", "#ffffff", "#d9e3e9", "#ad3323"
 HOME = porter.APP.parent
-VERSION = "0.3.0"
+VERSION = "0.4.0-dev"
 TOOL_STATES = {
     "ok": ("Verified", "校验通过", TEAL, "#e0f5ee"),
     "missing": ("Missing", "缺失", "#8a5104", "#fff3d7"),
@@ -703,10 +703,10 @@ class Window:
                 (
                     "A",
                     tr("Target hardware", "目标硬件"),
-                    "super.img  +  boot  +  AVB",
+                    "super.img  /  payload.bin + super_layout.img",
                     tr(
-                        "Select images containing super.img and the original boot chain.",
-                        "请选择包含 super.img 和原厂启动链文件的 images 文件夹。",
+                        "Select a factory image directory or full OTA. OTA builds need matching LP metadata.",
+                        "可选择原厂镜像目录或全量 OTA。用 OTA 构建时需提供匹配的原厂分区布局。",
                     ),
                 ),
                 (

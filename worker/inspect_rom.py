@@ -220,6 +220,12 @@ def read_rom(root, role):
                   f"{label} · 分区校验失败 / OTA partition mismatch: {path.name}")
             if role == "target" and n in BASE:
                 os.link(path, STOCK / path.name)
+        if role == "target":
+            extras = folder / "oem_zip"
+            if extras.is_dir() and extras.resolve().parent == folder.resolve():
+                manifest["supplemental"] = sorted(
+                    f.name for f in extras.glob("*.zip") if f.name.lower().startswith(("oem_", "vgc_"))
+                )
         (parent / "ota.json").write_text(json.dumps(manifest), encoding="utf8")
         template = folder / "super_layout.img"
         if role == "target" and template.exists():
@@ -698,6 +704,20 @@ def evaluate(config):
     missing_boot = [n for n in required if not (STOCK / (n + ".img")).is_file()]
     if missing_boot:
         add("block", "Boot set", "Missing target / 缺少目标文件 " + ", ".join(missing_boot))
+    elif a["kind"] == "payload" and not layout:
+        try:
+            import sign
+
+            linked = {getattr(d, "partition_name", "") for d in sign.parse(STOCK / "vbmeta.img")[2]}
+            extra = sorted(linked.intersection({"vbmeta_oem", "vbmeta_vgc"}))
+            if extra:
+                names = ", ".join(extra)
+                count = len(a["ota"].get("supplemental", []))
+                add("block", "AVB",
+                    f"Additional stock chains required: {names}. Found {count} OEM/VGC archives. No variant selected.",
+                    f"目标 A 还依赖 {names}。找到 {count} 个 OEM/VGC 附包，当前版本未合并这些变体。")
+        except Exception as exc:
+            add("block", "AVB", str(exc))
     if not missing_boot and layout:
         try:
             import sign
@@ -774,7 +794,7 @@ def evaluate(config):
         f"剩余 {free / GIB:.1f} GiB · 预留 {budget / GIB:.1f} GiB",
     )
     return dict(
-        version="0.3.0",
+        version="0.4.0-dev",
         slots=config["slots"],
         modes=modes,
         custom=selected,

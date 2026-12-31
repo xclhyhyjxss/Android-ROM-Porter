@@ -252,6 +252,21 @@ class ToolTests(Workspace):
 
 
 class Metadata(Workspace):
+    def test_partial_and_truncated_payloads(self):
+        import struct
+
+        for metadata in (b"\x60\x09", b"\x80\x01\x01", b"\x6a\x7f", b"\x80"):
+            payload = self.root / "payload.bin"
+            payload.write_bytes(struct.pack(">4sQQI", b"CrAU", 2, len(metadata), 0) + metadata)
+            with self.subTest(data=metadata), self.assertRaises(ValueError):
+                rom.ota.manifest(payload, "00" * 32)
+
+    def test_ota_rejects_group_limit_mismatch(self):
+        layout = dict(flags=1, groups=[dict(name="default"), dict(name="group_a", max_bytes=1024)])
+        manifest = dict(snapshot=True, groups={"group": dict(max_bytes=4096, members=["system"])})
+        with self.assertRaisesRegex(ValueError, "group limits"):
+            rom.ota.apply_layout(layout, manifest)
+
     def test_vendor_image_directory(self):
         self.write("ofp_version.txt", "1")
         self.write("build.prop", "ro.build.version.sdk=37")
