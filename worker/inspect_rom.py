@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import ota
 from super_lp import BIN, REPORT, ROOT, STOCK, check, parts
 
 FRAMEWORK = ("system", "product", "system_ext")
@@ -196,22 +198,29 @@ def read_rom(root, role):
         src = folder / name
         add(src)
         dumper = BIN / "payload-dumper-go.exe"
-        result = subprocess.check_output(
-            [dumper, "-l", "-m", src], text=True, encoding="utf8", errors="replace"
-        )
-        sizes = {n: int(v) * 1024 for n, v in re.findall(r"(?m)^([a-zA-Z0-9_]+):(\d+)\s*$", result)}
-        selected = [
-            k
-            for k in (*FRAMEWORK, "vendor", "odm", "vendor_dlkm", "vbmeta_system", "boot")
-            if k in sizes
-        ]
-        check("system" in selected, "Full OTA payload required")
-        required = sum(sizes[n] for n in selected)
+        manifest = ota.manifest(src, inputs[name])
+        entries = manifest["partitions"]
+        dynamic = {n for g in manifest["groups"].values() for n in g["members"]}
+        wanted = set(FRAMEWORK) | {"odm", "vendor", "vendor_dlkm", "boot", "vbmeta_system"}
+        if role == "target":
+            check(not dynamic.intersection(DATA | set(BASE)), "Reserved partition in OTA group")
+            wanted.update(dynamic, BASE)
+        selected = sorted(wanted.intersection(entries))
+        check("system" in selected, f"{label} · 全量 OTA 缺少 system / No system partition")
+        required = sum(entries[n]["bytes"] for n in selected)
         check(required < shutil.disk_usage(ROOT).free - 2 * GIB, "Insufficient space for payload")
         step(role + " / extracting " + ", ".join(selected))
         subprocess.run(
             [dumper, "-q", "-c", "6", "-p", ",".join(selected), "-o", out, src], check=True
         )
+        for n in selected:
+            path = user_file(out / (n + ".img"))
+            inputs[path.name] = digest(path, label)
+            check(path.stat().st_size == entries[n]["bytes"] and inputs[path.name] == entries[n]["sha256"],
+                  f"{label} · 分区校验失败 / OTA partition mismatch: {path.name}")
+            if role == "target" and n in BASE:
+                os.link(path, STOCK / path.name)
+        (parent / "ota.json").write_text(json.dumps(manifest), encoding="utf8")
         kind = "payload"
     else:
         suffix = name[len("system") : -4]
@@ -222,7 +231,7 @@ def read_rom(root, role):
         kind = "loose"
     if role == "target":
         for n in image_names():
-            if (folder / n).is_file():
+            if kind != "payload" and (folder / n).is_file():
                 copy(folder / n, STOCK / n)
     elif not (out / "vbmeta_system.img").exists() and (folder / "vbmeta_system.img").exists():
         copy(folder / "vbmeta_system.img", out / "vbmeta_system.img")
@@ -435,6 +444,8 @@ def prepare(config):
         step(role + " / reading build.prop, VINTF, SELinux")
         obj = collect(role)
         obj.update(kind=kind, hashes=hashes)
+        if kind == "payload":
+            obj["ota"] = json.loads((ROOT / role / "ota.json").read_text("utf8"))
         data[role] = obj
         if role == "target" and layout:
             (REPORT / "layout.json").write_text(json.dumps(layout))
@@ -542,6 +553,13 @@ def evaluate(config):
         findings.append([level, key, en, zh or en])
 
     compatibility(a, b, add)
+    for role, obj in (("A", a), ("B", b)):
+        if "ota" in obj:
+            data = obj["ota"]
+            count = len(data["partitions"])
+            members = ", ".join(n for g in data["groups"].values() for n in g["members"])
+            add("pass", "OTA", f"{role} · {count} partitions, extracted images verified · {members}",
+                f"{role} · 全量 OTA 共 {count} 个分区，已提取镜像校验通过 · {members}")
     if "properties" in (a["kind"], b["kind"]):
         roles = ", ".join(k for k, item in (("A", a), ("B", b)) if item["kind"] == "properties")
         add(
