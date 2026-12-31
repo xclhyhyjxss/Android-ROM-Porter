@@ -1,6 +1,8 @@
 """Opt-in offline integration test. Creates tiny artificial Android images, never a phone."""
 
+import hashlib
 import json
+import struct
 import os
 import subprocess
 import sys
@@ -9,6 +11,38 @@ import zipfile
 from pathlib import Path
 
 import porter
+
+
+def full_ota(root):
+    """Generate the minimal A/B full payload from our artificial stock partitions."""
+    def varint(value):
+        if value < 128:
+            return bytes([value])
+        return bytes([128 | (value & 127)]) + varint(value >> 7)
+
+    def field(key, value):
+        if isinstance(value, int):
+            return varint(key * 8) + varint(value)
+        return varint(key * 8 + 2) + varint(len(value)) + value
+
+    payload = bytearray()
+    manifest = field(3, 4096) + field(12, 0)
+    for n in ("system", "vendor", "boot", "vbmeta_system", "vbmeta"):
+        folder = root if n in ("system", "vendor") else root / "stock"
+        data = (folder / (n + ".img")).read_bytes()
+        digest = hashlib.sha256(data).digest()
+        info = field(1, len(data)) + field(2, digest)
+        ext = field(1, 0) + field(2, len(data) // 4096)
+        op = field(1, 0) + field(2, len(payload)) + field(3, len(data)) + field(6, ext) + field(8, digest)
+        manifest += field(13, field(1, n.encode()) + field(7, info) + field(8, op))
+        payload.extend(data)
+    group = field(1, b"test") + field(2, 30000000) + field(3, b"system") + field(3, b"vendor")
+    manifest += field(15, field(1, group) + field(2, 1))
+    ota = root / "ota"
+    ota.mkdir()
+    (ota / "payload.bin").write_bytes(struct.pack(">4sQQI", b"CrAU", 2, len(manifest), 0) + manifest + payload)
+    with (root / "raw.img").open("rb") as f:
+        (ota / "super_layout.img").write_bytes(f.read(12288 + 65536 * 6))
 
 
 def integration():
@@ -142,6 +176,7 @@ def integration():
             ]
         cmd(tools / "lpmake.exe", *args, "--output", "stock/super.img")
         cmd(tools / "lpmake.exe", *[v for v in args if v != "--sparse"], "--output", "raw.img")
+        full_ota(root)
         (root / "system.img").unlink()
         system("other_test", 35)
         (root / "system.img").rename(root / "other/system.img")
@@ -198,6 +233,20 @@ def integration():
             r = session.analyze()
             assert r["can_build"] and r["inputs"]["target"]["sdk"] == "35"
             session.close()
+            ota = porter.Session(dict(cfg, target=str(root / "ota"), modes=["lite"], slots="a"))
+            try:
+                result = ota.analyze()
+                assert result["inputs"]["target"]["kind"] == "payload"
+                assert result["can_build"], result["checks"]
+                assert (ota._compile() / "port_a_lp.json").is_file()
+                (root / "ota/super_layout.img").unlink()
+                result = ota.analyze()
+                assert not result["can_build"] and any(
+                    k == "Layout" and level == "block" for level, k, *_ in result["checks"]
+                )
+                print("PASS full OTA with LP metadata, blocked without metadata")
+            finally:
+                ota.close()
             system("other_test", 34)
             (root / "system.img").replace(root / "other/system.img")
             r = session.analyze()

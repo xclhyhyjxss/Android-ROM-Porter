@@ -54,7 +54,15 @@ def _read(f, file, out, reference):
     return _layout(f, end, chunks, out, reference)
 
 
-def _layout(f, end, chunks, out, reference):
+def metadata_prefix(file):
+    """Accept a raw super prefix containing geometry and ALL redundant LP tables."""
+    size = file.stat().st_size
+    check(12288 <= size <= 128 << 20 and size % 4096 == 0, "Invalid super_layout.img size")
+    with file.open("rb") as f:
+        return _layout(f, size, [(0, size, 0)], None, None, prefix=True)
+
+
+def _layout(f, end, chunks, out, reference, prefix=False):
     def stream(pos, size):
         for a, b, data in chunks:
             if b <= pos:
@@ -110,6 +118,11 @@ def _layout(f, end, chunks, out, reference):
         for n, flags, limit in table(2, "<36sIQ")
     ]
     ((first, align, off, total, disk, _flags),) = table(3, "<QIIQ36sI")
+    if prefix:
+        check(12288 + slots * cap * 2 <= end <= first * 512 <= total <= 128 << 30,
+              "Invalid LP metadata prefix or physical size")
+        check(total % logical == 0 and not _flags, "Invalid LP physical device")
+        end = total
     check(total == end and name(disk) == "super", "device")
     info = {
         "device": name(disk),

@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import ota
-from super_lp import BIN, REPORT, ROOT, STOCK, check, parts
+from super_lp import BIN, REPORT, ROOT, STOCK, check, metadata_prefix, parts
 
 FRAMEWORK = ("system", "product", "system_ext")
 BASE = (
@@ -221,6 +221,13 @@ def read_rom(root, role):
             if role == "target" and n in BASE:
                 os.link(path, STOCK / path.name)
         (parent / "ota.json").write_text(json.dumps(manifest), encoding="utf8")
+        template = folder / "super_layout.img"
+        if role == "target" and template.exists():
+            add(template)
+            info = ota.apply_layout(metadata_prefix(template), manifest)
+            check(inputs[template.name] == digest(template), "LP metadata changed")
+            original = {n: entries[n]["bytes"] for n in dynamic}
+            check(capacity(info, original, "a")[0], "OTA exceeds target super capacity")
         kind = "payload"
     else:
         suffix = name[len("system") : -4]
@@ -555,9 +562,9 @@ def evaluate(config):
     compatibility(a, b, add)
     for role, obj in (("A", a), ("B", b)):
         if "ota" in obj:
-            data = obj["ota"]
-            count = len(data["partitions"])
-            members = ", ".join(n for g in data["groups"].values() for n in g["members"])
+            ota_data = obj["ota"]
+            count = len(ota_data["partitions"])
+            members = ", ".join(n for g in ota_data["groups"].values() for n in g["members"])
             add("pass", "OTA", f"{role} · {count} partitions, extracted images verified · {members}",
                 f"{role} · 全量 OTA 共 {count} 个分区，已提取镜像校验通过 · {members}")
     if "properties" in (a["kind"], b["kind"]):
@@ -676,12 +683,16 @@ def evaluate(config):
             )
             if not fits and "product" not in plan:
                 add("block", "Capacity", "Insufficient super capacity", "目标 super 容量不足")
+    elif a["kind"] == "payload":
+        add("block", "Layout",
+            "Target OTA needs a matching raw LP metadata prefix (super_layout.img) beside payload.bin.",
+            "目标 A 已识别为全量 OTA。缺少同机型原厂 super_layout.img 布局，不能从分组上限推算物理容量。")
     else:
         add(
             "block",
             "Layout",
-            "Select an extracted target factory folder with super.img. OTA or loose targets are inspection-only.",
-            "目标机需要原厂 super.img。OTA 或散装分区作为目标时仅支持分析。",
+            "Provide factory super.img or a full target OTA with matching LP metadata.",
+            "目标 A 需要原厂 super.img，或带匹配布局的全量 OTA。散装镜像仅支持分析。",
         )
     required = ["boot", "vbmeta", "vbmeta_system"]
     missing_boot = [n for n in required if not (STOCK / (n + ".img")).is_file()]

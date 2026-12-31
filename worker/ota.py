@@ -92,3 +92,30 @@ def manifest(path, digest):
           "Invalid OTA dynamic partitions")
     check(len(set(n.lower() for n in partitions)) == len(partitions), "Ambiguous OTA partition names")
     return dict(partitions=partitions, groups=groups, snapshot=snapshot)
+
+
+def apply_layout(layout, manifest):
+    """Keep the physical device geometry. Supply logical contents from verified OTA images."""
+    groups = manifest["groups"]
+    check(groups and bool(layout["flags"] & 1) == manifest["snapshot"],
+          "OTA 与原厂布局的快照设置不符 / OTA snapshot mismatch")
+    check(layout["flags"] in (0, 1) and layout["groups"][0]["name"] == "default",
+          "Unsupported LP flags or groups")
+    limits = {g["name"]: g["max_bytes"] for g in layout["groups"][1:]}
+    expected = {g + s: v["max_bytes"] for g, v in groups.items() for s in ("_a", "_b")}
+    check(limits == expected and len(limits) == len(layout["groups"]) - 1 and all(limits.values()),
+          "OTA 与原厂分组容量不符 / OTA group limits mismatch")
+    members = {n: g for g, v in groups.items() for n in v["members"]}
+    parts = layout["partitions"]
+    check(members and set(parts) == {n + s for n in members for s in ("_a", "_b")},
+          "OTA 与原厂分区列表不符 / OTA partition list mismatch")
+    for n, group in members.items():
+        entry = manifest["partitions"][n]
+        check(entry["bytes"] % layout["block_size"] == 0, "Unaligned OTA partition: " + n)
+        for suffix in ("_a", "_b"):
+            p = parts[n + suffix]
+            check(p["attr"] == 1 and p["group"] == group + suffix, "OTA group mismatch: " + n)
+            p.update(size=entry["bytes"] if suffix == "_a" else 0, ranges=[])
+            if suffix == "_a":
+                p["sha256"] = entry["sha256"]
+    return layout
