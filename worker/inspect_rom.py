@@ -53,11 +53,16 @@ RADIO = (
 GIB = 1 << 30
 
 
-def digest(path):
+def digest(path, image_role=None):
     h = hashlib.sha256()
+    empty = image_role is not None
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(8 << 20), b""):
             h.update(chunk)
+            if empty and chunk.count(0) != len(chunk):
+                empty = False
+    if empty:
+        raise ValueError(f"{image_role} · {path.name} · 空文件或全零镜像，请重新解包 / Empty or all-zero image")
     return h.hexdigest()
 
 
@@ -81,7 +86,12 @@ def location(root):
     if root.is_file():
         root = root.parent
     choices = []
-    for folder in [root, root / "images", *root.glob("*/images")]:
+    folders = [root]
+    for pattern in ("images", "image", "IMAGES", "IMAGE"):
+        folders.extend([root / pattern, *root.glob("*/" + pattern)])
+    for folder in dict.fromkeys(folders):
+        if not folder.is_dir() or not folder.resolve().is_relative_to(root.resolve()):
+            continue
         for name in ("super.img", "payload.bin", "system.img", "system_a.img", "system_b.img"):
             if (folder / name).is_file():
                 choices.append((folder, name))
@@ -91,10 +101,9 @@ def location(root):
         for n in ("system/system/build.prop", "system/build.prop", "build.prop")
     ):
         return root, "build.prop"
-    check(
-        len(choices) == 1,
-        "Select a single extracted ROM directory with super.img, payload.bin, system.img or system build.prop",
-    )
+    check(choices, "未找到系统镜像 / Select a folder with super.img, payload.bin or system.img")
+    check(len(choices) == 1, "检测到多个固件目录，请直接选择一个 / Multiple ROMs: " +
+          ", ".join(str(folder) for folder, _ in choices[:4]))
     return choices[0]
 
 
@@ -132,7 +141,11 @@ def read_layout(info):
 
 
 def read_rom(root, role):
-    folder, name = location(root)
+    label = "目标机 A / Target" if role == "target" else "供体机 B / Donor"
+    try:
+        folder, name = location(root)
+    except ValueError as exc:
+        raise ValueError(f"{label} · {root} · {exc}") from exc
     parent = ROOT / role
     parent.mkdir()
     out = parent / "images"
@@ -142,7 +155,7 @@ def read_rom(root, role):
 
     def add(p):
         user_file(p)
-        inputs[p.name] = digest(p)
+        inputs[p.name] = digest(p, label if p.suffix.lower() == ".img" else None)
 
     def copy(p, dest):
         add(p)
@@ -530,11 +543,12 @@ def evaluate(config):
 
     compatibility(a, b, add)
     if "properties" in (a["kind"], b["kind"]):
+        roles = ", ".join(k for k, item in (("A", a), ("B", b)) if item["kind"] == "properties")
         add(
             "block",
             "Images",
-            "Properties only. Actual images required for generation.",
-            "仅提供了属性文件，生成时还需要实际镜像。",
+            f"{roles} · Only build.prop found. Select extracted IMAGES or a full OTA.",
+            f"{roles} · 仅读取了 build.prop，请选择含实际系统镜像的 IMAGES 目录或全量 OTA。",
         )
     levels, requested, kernels = aidl_summary(d / "meta", a["levels"])
     present = bool(a["levels"] and set(a["levels"]) <= set(levels))
@@ -674,7 +688,9 @@ def evaluate(config):
         or a["device"] in ("generic", "unknown", ".", "..")
     ):
         add("block", "Identity", "Cannot establish target product", "无法确定目标机设备代号")
-    if "product" in available and b["formats"]["product"] != "erofs":
+    if "product" in available and b["formats"]["product"] == "absent":
+        add("block", "product", "Donor product.img missing", "供体 B 未读取到 product.img，无法判断格式。")
+    elif "product" in available and b["formats"]["product"] != "erofs":
         add(
             "block",
             "product",

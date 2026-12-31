@@ -252,6 +252,22 @@ class ToolTests(Workspace):
 
 
 class Metadata(Workspace):
+    def test_vendor_image_directory(self):
+        self.write("ofp_version.txt", "1")
+        self.write("build.prop", "ro.build.version.sdk=37")
+        image = self.write("image/system.img", "image")
+        self.assertEqual(rom.location(self.root), (image.parent, image.name))
+        self.write("IMAGES/super.img", "other")
+        with self.assertRaisesRegex(ValueError, "多个"):
+            rom.location(self.root)
+
+    def test_zero_image_identifies_role(self):
+        self.write("donor-firmware/system.img", "\0" * 8192)
+        with patch.object(rom, "ROOT", self.root), self.assertRaisesRegex(
+            ValueError, "供体.*system.img.*全零"
+        ):
+            rom.read_rom(self.folders[1], "donor")
+
     def trees(self):
         self.write(
             "system/build.prop",
