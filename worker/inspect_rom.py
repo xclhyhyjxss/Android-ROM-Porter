@@ -729,7 +729,7 @@ def evaluate(config):
         f"剩余 {free / GIB:.1f} GiB · 预留 {budget / GIB:.1f} GiB",
     )
     return dict(
-        version="0.2.0",
+        version="0.3.0",
         slots=config["slots"],
         modes=modes,
         custom=selected,

@@ -14,6 +14,12 @@ GsDsfXF0Ic2FwOWlKMT0G7ytYEwQibCdaWPRrXdRyPXrfzhasspTrSBaDw==
 -----END PUBLIC KEY-----
 """
 
+# Bind the download sources and the tested pins to this signed verifier.
+TOOL_SOURCES = {
+    "tools.json": "47a7dd9460e8244cd264773f4acecfdbb32e7e3581b6a2a483356243a040e7eb",
+    "fetch_tools.py": "69bafe7cbddd2666a525c5c331ca56bcafb3bcf9591f668f9ce583e842d27ecb",
+}
+
 
 class IntegrityError(RuntimeError):
     """A signed component is missing, changed, or could not be verified."""
@@ -24,6 +30,10 @@ def startup_payload(root):
     # Universal newlines keep Git's LF/CRLF conversions out of the signature.
     def read(name):
         return (root / name).read_text(encoding="utf-8-sig")
+
+    for name, expected in TOOL_SOURCES.items():
+        if hashlib.sha256(read(name).encode("utf8")).hexdigest() != expected:
+            raise IntegrityError(f"完整性校验失败，{name} 已更改，请重新获取完整源码。")
 
     blocks = []
     for name in ("README.md", "README.zh-CN.md"):

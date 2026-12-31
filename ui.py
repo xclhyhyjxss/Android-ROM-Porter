@@ -13,6 +13,7 @@ from integrity import IntegrityError, verify_startup
 
 try:
     import porter
+    import fetch_tools
 except IntegrityError as exc:
     if __name__ == "__main__":
         sys.exit(str(exc))
@@ -21,6 +22,13 @@ except IntegrityError as exc:
 NAVY, INK, MUTED, TEAL = "#132b39", "#182f40", "#465f71", "#006f62"
 BG, WHITE, LINE, RED = "#edf2f5", "#ffffff", "#d9e3e9", "#ad3323"
 HOME = porter.APP.parent
+VERSION = "0.3.0"
+TOOL_STATES = {
+    "ok": ("Verified", "校验通过", TEAL, "#e0f5ee"),
+    "missing": ("Missing", "缺失", "#8a5104", "#fff3d7"),
+    "mismatch": ("Mismatch", "校验失败", RED, "#ffede8"),
+    "error": ("Error", "读取失败", RED, "#ffede8"),
+}
 STATES = {
     "info": ("Info", "信息", "#24456f", "#e6eefa"),
     "pass": ("Pass", "通过", TEAL, "#e0f5ee"),
@@ -183,7 +191,7 @@ class Consent(tk.Toplevel):
 class Window:
     def __init__(self, root, zh=False, defaults=None):
         self.root, self.zh = root, zh
-        root.title("Android ROM Porter   /   0.2.0")
+        root.title("Android ROM Porter   /   " + VERSION)
         root.geometry(
             f"{min(1160, root.winfo_screenwidth() - 36)}x{min(850, root.winfo_screenheight() - 72)}"
         )
@@ -192,6 +200,10 @@ class Window:
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.messages = queue.Queue()
         self.busy = False
+        self.tool_states = None
+        self.tool_errors = {}
+        self.tool_generation = 0
+        self.pending_check = None
         self.report = None
         self.values = [
             tk.StringVar(root, value=p)
@@ -215,16 +227,24 @@ class Window:
         for v in self.values + [self.slots, self.mode, self.custom, self.compressed]:
             v.trace_add("write", self.invalidate)
         self.draw()
-        self.root.after(100, self.poll)
+        self.check_later()
+        self.poll_id = self.root.after(100, self.poll)
+        self.root.bind("<Destroy>", self.cancel_callbacks, add="+")
 
     def tr(self, en, zh):
         return zh if self.zh else en
+
+    def cancel_callbacks(self, event):
+        if event.widget is self.root:
+            self.root.after_cancel(self.poll_id)
+            if self.pending_check is not None:
+                self.root.after_cancel(self.pending_check)
 
     def close(self):
         if self.busy:
             messagebox.showinfo(
                 "Android ROM Porter",
-                self.tr("Wait for the local task to finish.", "请等待本地任务完成。"),
+                self.tr("Wait for the task to finish.", "请等待当前任务完成。"),
             )
         else:
             self.discard()
@@ -242,7 +262,7 @@ class Window:
         top = box(self.root, NAVY)
         top.pack(fill="x")
         label(top, "Android ROM Porter", 18, WHITE, True).pack(side="left", padx=(24, 14), pady=15)
-        label(top, "0.2.0   /   " + tr("OFFLINE LAB", "离线实验室"), 9, "#8bdace", True).pack(
+        label(top, VERSION + "   /   " + tr("OFFLINE LAB", "离线实验室"), 9, "#8bdace", True).pack(
             side="left"
         )
         lang = button(top, "English" if self.zh else "简体中文", self.toggle)
@@ -279,8 +299,8 @@ class Window:
         left = box(main, width=384)
         left.pack(side="left", fill="y", padx=(0, 16))
         left.pack_propagate(False)
-        scan = button(left, tr("Analyze compatibility", "检查兼容性"), lambda: self.run(None), True)
-        scan.pack(side="bottom", fill="x", padx=16, pady=8)
+        self.scan = button(left, tr("Analyze compatibility", "检查兼容性"), lambda: self.run(None), True)
+        self.scan.pack(side="bottom", fill="x", padx=16, pady=8)
         pane = tk.Canvas(left, highlightthickness=0, bg=WHITE)
         form_scroll = ttk.Scrollbar(left, orient="vertical", command=pane.yview)
         pane.configure(yscrollcommand=form_scroll.set)
@@ -382,12 +402,28 @@ class Window:
         compress.pack(side="left")
         choose = button(row, tr("Select partitions…", "选择分区…"), self.choose)
         choose.pack(side="right")
-        self.controls.extend([scan, compress, choose])
+        self.controls.extend([self.scan, compress, choose])
         right = box(main)
         right.pack(fill="both", expand=True)
-        label(right, tr("02    Compatibility report", "02    兼容性报告"), 14, INK, True).pack(
-            fill="x", padx=20, pady=(16, 10)
+        heading = box(right)
+        heading.pack(fill="x", padx=20, pady=(12, 8))
+        self.recheck = button(heading, tr("Recheck", "重新检测"), self.check_later)
+        self.recheck.pack(side="right")
+        self.tool_summary = label(heading, "", 10, TEAL, True)
+        self.tool_summary.pack(side="right", padx=10)
+        self.section = label(heading, "", 14, INK, True)
+        self.section.pack(side="left")
+        self.tool_actions = box(right)
+        self.download = button(
+            self.tool_actions, tr("Download missing", "下载缺失工具"),
+            lambda: self.tool_task("download"), True,
         )
+        self.repair = button(
+            self.tool_actions, tr("Repair mismatches", "修复校验失败项"),
+            lambda: self.tool_task("repair"),
+        )
+        self.download.pack(side="left", expand=True, fill="x", padx=(0, 4))
+        self.repair.pack(side="right", expand=True, fill="x", padx=(4, 0))
         self.banner = box(right, BG)
         self.banner.pack(fill="x", padx=20, pady=(0, 8))
         self.banner_text = label(self.banner, "", 10, INK, True, wraplength=550, justify="left")
@@ -410,7 +446,8 @@ class Window:
             self.banner_text.config(wraplength=max(200, e.width - 20))
             for row in self.listing.winfo_children():
                 if hasattr(row, "detail"):
-                    row.detail.config(wraplength=max(180, e.width - 204))
+                    margin = 32 if self.tool_actions.winfo_manager() else 204
+                    row.detail.config(wraplength=max(180, e.width - margin))
 
         canvas.bind("<Configure>", resize)
 
@@ -513,7 +550,118 @@ class Window:
             self.options = []
         self.discard()
         self.report = None
+        if name == str(self.values[2]):
+            self.check_later(300)
+            return
         self.render()
+
+    def check_later(self, delay=0):
+        if self.pending_check is not None:
+            self.root.after_cancel(self.pending_check)
+        self.tool_generation += 1
+        self.tool_states = None
+        self.tool_errors = {}
+        self.pending_check = self.root.after(delay, self.tool_task, "check")
+        self.render()
+
+    def tool_task(self, action):
+        self.pending_check = None
+        if self.busy:
+            return
+        # A slow read-only check can outlive the window. Keep Tk objects on the main thread.
+        folder, generation, messages = self.values[2].get(), self.tool_generation, self.messages
+        if action != "check":
+            self.discard()
+            self.report = None
+            self.tool_errors = {}
+            self.set_busy(True)
+            self.render()
+            self.status.config(text=self.tr("Checking tools…", "正在检查工具…"))
+
+        def progress(*event):
+            messages.put(("tool_progress", event))
+
+        def completed(*event):
+            messages.put(("tool_result", event))
+
+        def worker():
+            try:
+                if action == "check":
+                    states, errors = fetch_tools.check_tools(folder), {}
+                else:
+                    states, errors = fetch_tools.install(folder, action, progress, completed)
+            except Exception as exc:
+                states, errors = {}, {"folder": fetch_tools.error_text(exc)}
+            messages.put(("tools", (generation, action, states, errors)))
+
+        threading.Thread(target=worker, daemon=action == "check").start()
+
+    def tools_ready(self):
+        return bool(self.tool_states) and not self.tool_errors and all(
+            t.state == "ok" for t in self.tool_states.values()
+        )
+
+    def render_tools(self):
+        tr = self.tr
+        ready = self.tools_ready()
+        waiting = self.tool_states is None
+        items = self.tool_states or {}
+        states = [item.state for item in items.values()]
+        count = f"{states.count('ok')}/{len(fetch_tools.PIN)}"
+        self.tool_summary.config(
+            text=tr("Checking…", "检测中…") if waiting else tr("Tools ", "工具 ") + count,
+            fg=MUTED if waiting else TEAL if ready else RED,
+        )
+        self.scan.config(state="normal" if ready and not self.busy else "disabled")
+        self.recheck.config(state="disabled" if self.busy or waiting else "normal")
+        self.download.config(state="normal" if "missing" in states and not self.busy else "disabled")
+        self.repair.config(state="normal" if "mismatch" in states and not self.busy else "disabled")
+        if ready or self.report is not None:
+            self.section.config(text=tr("02    Compatibility report", "02    兼容性报告"))
+            self.tool_actions.pack_forget()
+            return False
+        self.section.config(text=tr("02    Dependencies", "02    工具依赖"))
+        self.tool_actions.pack(before=self.banner, fill="x", padx=20, pady=(0, 8))
+        text = tr(
+            "Download missing files or replace files that failed SHA-256. Only these actions use the network.",
+            "下载只补齐缺失文件，修复只替换 SHA-256 不符的文件。点击后才会联网。",
+        )
+        if waiting:
+            text = tr("Checking local SHA-256 hashes…", "正在本地核对 SHA-256…")
+        elif self.busy:
+            text = tr(
+                "Downloading and verifying each file before installation…",
+                "正在逐个下载并核对 SHA-256，校验通过后才会安装。",
+            )
+        elif self.tool_errors:
+            text = self.tool_errors.get("folder") or tr(
+                "Some tools failed. See the errors below and retry.",
+                "部分工具处理失败，请查看下方原因后重试。",
+            )
+        bg = "#ffede8" if self.tool_errors else BG
+        self.banner.config(bg=bg)
+        self.banner_text.config(text=text, fg=RED if self.tool_errors else INK, bg=bg)
+        if not self.busy:
+            self.status.config(text=tr("Local check only. No files uploaded.", "本地检查，不上传文件。"))
+        for name in sorted(items, key=lambda n: (n not in self.tool_errors, items[n].state == "ok")):
+            item = items[name]
+            en, zh, fg, bg = TOOL_STATES[item.state]
+            row = box(self.listing)
+            row.pack(fill="x", padx=6, pady=5)
+            head = box(row)
+            head.pack(fill="x")
+            pill = label(head, tr(en, zh), 9, fg, True, width=11)
+            pill.config(bg=bg, anchor="center", pady=4)
+            pill.pack(side="left", padx=(0, 10))
+            label(head, name, 10, INK, True).pack(side="left")
+            detail = self.tool_errors.get(name) or item.detail
+            row.detail = label(
+                row, detail, 9, RED, justify="left",
+                wraplength=max(180, self.listing.winfo_width() - 32),
+            )
+            if detail:
+                row.detail.pack(fill="x", pady=(4, 0))
+        return True
 
     def render(self):
         tr = self.tr
@@ -526,6 +674,8 @@ class Window:
         ok = self.report and self.report["can_build"] and self.session is not None
         self.save.config(state="normal" if self.report and not self.busy else "disabled")
         self.start.config(state="normal" if ok and not self.busy else "disabled")
+        if self.render_tools():
+            return
         if not self.report:
             self.banner_text.config(
                 text=tr(
@@ -648,15 +798,21 @@ class Window:
         if dialog.result:
             self.run(dialog.result)
 
+    def set_busy(self, busy):
+        self.busy = busy
+        for widget in self.controls:
+            widget.config(state="disabled" if busy else "normal")
+        if not busy:
+            self.bar.stop()
+            self.bar.config(mode="determinate", value=0)
+
     def run(self, answers):
-        if self.busy:
+        if self.busy or not self.tools_ready():
             return
-        self.busy = True
+        self.set_busy(True)
         self.render()
         self.bar.config(mode="indeterminate")
         self.bar.start(14)
-        for widget in self.controls:
-            widget.config(state="disabled")
         args = [v.get() for v in self.values] + [self.slots.get()]
         mode, custom, compressed = self.mode.get(), self.custom.get(), self.compressed.get()
         self.status.config(text=self.tr("Checking inputs…", "正在检查输入文件…"))
@@ -687,11 +843,40 @@ class Window:
             if kind == "progress":
                 self.status.config(text=result.removeprefix(">> "))
                 continue
-            self.bar.stop()
-            self.bar.config(mode="determinate", value=0)
-            self.busy = False
-            for widget in self.controls:
-                widget.config(state="normal")
+            if kind == "tool_progress":
+                _, index, count, received, total = result
+                self.status.config(text=tr("Downloading ", "正在下载 ") + fetch_tools.progress_text(*result))
+                if total:
+                    self.bar.stop()
+                    percent = 100 * (index - 1 + received / total) / count
+                    self.bar.config(mode="determinate", value=percent)
+                elif str(self.bar["mode"]) != "indeterminate":
+                    self.bar.config(mode="indeterminate")
+                    self.bar.start(14)
+                continue
+            if kind == "tool_result":
+                name, item, error = result
+                self.tool_states[name] = item
+                if error:
+                    self.tool_errors[name] = error
+                if not self.tools_ready():
+                    self.render()
+                continue
+            if kind == "tools":
+                generation, action, states, errors = result
+                if generation != self.tool_generation:
+                    continue
+                if action != "check":
+                    self.set_busy(False)
+                self.tool_states, self.tool_errors = states, errors
+                if not self.tools_ready() and self.report is not None:
+                    self.discard()
+                    self.report = None
+                self.render()
+                if action != "check" and self.tools_ready():
+                    self.status.config(text=tr("All tools verified.", "全部工具校验通过。"))
+                continue
+            self.set_busy(False)
             if kind == "report":
                 self.report = result
                 self.options = result["options"]
@@ -700,6 +885,7 @@ class Window:
                 self.report = None
             self.render()
             if kind == "error":
+                self.check_later()
                 self.status.config(text=tr("Stopped. Check your inputs.", "已停止，请检查输入。"))
                 messagebox.showerror(tr("Task stopped", "任务已停止"), result[-1600:])
             elif kind == "done":
@@ -711,7 +897,7 @@ class Window:
                     + str(result),
                 ):
                     os.startfile(result)
-        self.root.after(100, self.poll)
+        self.poll_id = self.root.after(100, self.poll)
 
 
 if __name__ == "__main__":

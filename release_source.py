@@ -66,5 +66,5 @@ def package(root, output):
 
 
 if __name__ == "__main__":
-    path = ROOT.parent / "Android-ROM-Porter-v0.2.0-source.zip"
+    path = ROOT.parent / "Android-ROM-Porter-v0.3.0-source.zip"
     print(package(ROOT, path), path.name)

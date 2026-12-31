@@ -4,19 +4,25 @@
 >
 > 本项目永久免费开源，如有倒卖，请联系作者喵
 
-**v0.2.0 · Windows x64 · Offline research tool · [简体中文](README.zh-CN.md)**
+**v0.3.0 · Windows x64 · Offline research tool · [简体中文](README.zh-CN.md)**
 
-Use a target phone’s factory firmware as the hardware base and a donor ROM as the Android framework source. The app reads both builds, checks whether it can assemble the selected layout, and writes local ZIP64 archives. Version 0.2.0 replaces the fixed device profile with image inspection. Device support depends on the partition layout, filesystems and AVB chain.
+Use a target phone’s factory firmware as the hardware base and a donor ROM as the Android framework source. The app reads both builds, checks whether it can assemble the selected layout, and writes local ZIP64 archives. Device support depends on the partition layout, filesystems and AVB chain.
 
 >Back up the full device storage, baseband firmware, device-specific NV and calibration partitions, and personal files to independent storage. Check your recovery plan. Replacing a shared `super` can destroy the fallback slot.
 
 ## Get started
 
 1. Install 64-bit Python with Tcl/Tk and the Windows launcher. Use Python 3.10 or 3.11 and Git for Windows in its default location. Use a private, writable local NTFS volume with room for extraction, repacking and the selected outputs. The tool estimates space again after staging.
-2. Review [third-party dependencies](THIRD_PARTY.md). Place the six verified tools in `tools` beside the extracted `Android-ROM-Porter` folder, or run `py -3 -B fetch_tools.py --download` from inside the source folder. Only the optional downloader needs network access. The source ZIP contains no firmware or third-party binaries.
-3. Extract each trusted ROM into a separate directory. Create a separate empty output directory such as `runs` beside the source. Start `Launch.cmd`. Select target, donor, tools and output folders.
+2. Review [third-party dependencies](THIRD_PARTY.md) and start `Launch.cmd`. The app checks all six tools locally at startup and when you change the tools folder. The default is `tools` beside the source folder. Existing v0.2.0 tools work if their hashes match.
+3. Choose **Download missing** to fetch only absent files or **Repair mismatches** to replace only files that failed SHA-256. You can also supply the files offline and choose **Recheck**. Once the app shows **Tools 6/6**, select two separately extracted, trusted ROMs and an independent output directory such as `runs`.
 4. Select A, B or A + B **on the target**. These letters are independent of the target and donor roles. Pick an output type, then choose **Analyze compatibility**. Save the JSON for review. Changes to settings discard the staged files and require another analysis.
 5. If analysis allows an offline build, review the warnings and five confirmations before generating any archive. Cancel if any statement is untrue. The app cannot verify that backups exist. It does not store the answers, contact a phone or upload files.
+
+## Tool checks and recovery
+
+Only the download and repair actions contact GitHub. The app shows the file name, position in the batch, bytes received and percentage when the server provides a total. A failed transfer leaves the original file in place and the remaining downloads continue. Review the error next to the file, resolve any connection or permission issue, then retry. Close any programs using a locked file. A link or directory with a tool’s name requires manual review.
+
+The source ZIP contains no firmware or third-party binaries. For command-line setup, run `py -3 -B -X utf8 fetch_tools.py --check` from the source folder. Use `--download` or `--repair` in place of `--check` for the corresponding action. See [tool setup](THIRD_PARTY.md) for folder selection and exit status.
 
 ## What can be inspected or built
 
@@ -45,4 +51,4 @@ Each selected slot gets its own ZIP. Only one slot has populated logical partiti
 
 ## Maintenance and licensing
 
-Read [maintenance and test instructions](MAINTAINING.md) and the [Chinese upgrade guide](UPGRADE-v0.2.0.zh-CN.md). Original code and documentation are available under [Apache-2.0](LICENSE). Firmware, generated images, external programs and trademarks are outside that grant. Use only firmware you may lawfully process. Do not distribute vendor files without permission. This independent project provides no guarantee of bootability or recovery.
+Read [maintenance and test instructions](MAINTAINING.md) and the [v0.2.0 migration guide in Chinese](UPGRADE-v0.2.0.zh-CN.md). Original code and documentation are available under [Apache-2.0](LICENSE). Firmware, generated images, external programs and trademarks are outside that grant. Use only firmware you may lawfully process. Do not distribute vendor files without permission. This independent project provides no guarantee of bootability or recovery.

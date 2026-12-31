@@ -11,6 +11,18 @@ Obtain external tools from their projects and review their terms. The app uses t
 | 7-Zip | Optional [7-Zip](https://www.7-zip.org/) at `C:\Program Files\7-Zip\7z.exe` for experimental ext4 metadata extraction. |
 | Fastboot | [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) for the separate experimental device writer. Offline verification and the desktop app do not use it. |
 
-`fetch_tools.py --download` is separate from the runtime. It makes HTTPS requests to GitHub and its download hosts, stages only the named files, verifies SHA-256, and never overwrites an existing tool. For the tar archive it checks both archive and member digest. It never sends any user files. Rerun to resume missing files after a connection error. A different upstream release must be reviewed and tested before updating pins.
+## Tool setup
+
+Startup, folder changes and **Recheck** only inspect local files. The desktop buttons and `fetch_tools.py` use the same six pinned files. Git for Windows supplies OpenSSL separately and is required to launch the app. The app does not install system prerequisites or optional utilities.
+
+| Desktop action | Command-line flag | Effect |
+| --- | --- | --- |
+| Recheck | `--check` | Verify local files without creating a directory or downloading anything. |
+| Download missing | `--download` | Create the tools directory if necessary. Only install absent files. |
+| Repair mismatches | `--repair` | Replace only regular files with a different SHA-256. Keep the original until the replacement has passed verification. |
+
+Run `py -3 -B -X utf8 fetch_tools.py --check` from the source folder, substituting the desired flag. The default tools folder sits beside the source folder. Append `--folder "D:\ROM\tools"` to select another location. The command exits with 0 when all files pass and no operation failed. If both missing and mismatched files exist, run both operations.
+
+Downloads use HTTPS to GitHub and its download hosts. The downloader stages files on the same volume, checks both the archive and member digests for the tar file, and verifies the installed set again. No firmware or local files are sent. A failed item does not stop the rest. Retry the affected action after resolving the displayed error. Review and test a different upstream release before updating pins.
 
 Primary technical references include [Android LP metadata](https://android.googlesource.com/platform/system/core/+/refs/heads/main/fs_mgr/liblp/include/liblp/metadata_format.h), [VINTF matching rules](https://source.android.com/docs/core/architecture/vintf/match-rules) and [Android Verified Boot](https://android.googlesource.com/platform/external/avb/+/master/README.md).

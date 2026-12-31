@@ -1,16 +1,21 @@
 """Offline tests. No ROM binaries, download, fastboot process or device required."""
 
+import gc
 import hashlib
+import io
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import flash_package as flash
+import fetch_tools as tools
 import porter
 import release_source
 from integrity import IntegrityError, verify_startup
@@ -40,6 +45,210 @@ class Workspace(unittest.TestCase):
 
     def config(self, slots="a", mode="lite", custom=""):
         return porter.settings(*self.folders, slots, [mode], custom, False)
+
+
+class ToolTests(Workspace):
+    def setUp(self):
+        super().setUp()
+        self.folder = self.folders[2]
+        self.files = {"avbtool.py": b"script", "cygwin1.dll": b"dll", "lpmake.exe": b"exe"}
+        pins = {name: hashlib.sha256(data).hexdigest() for name, data in self.files.items()}
+        pin_patch = patch.dict(tools.PIN, pins, clear=True)
+        pin_patch.start()
+        self.addCleanup(pin_patch.stop)
+
+    def states(self):
+        return {name: item.state for name, item in tools.check_tools(self.folder).items()}
+
+    def test_local_scan_and_selective_install(self):
+        self.folder.rmdir()
+        with patch.object(tools.urllib.request, "urlopen") as network:
+            self.assertEqual(set(self.states().values()), {"missing"})
+            self.assertFalse(self.folder.exists())
+            self.folder.mkdir()
+            valid = self.write("tools/avbtool.py", "script")
+            broken = self.write("tools/cygwin1.dll", "old")
+            self.assertEqual(
+                self.states(),
+                {"avbtool.py": "ok", "cygwin1.dll": "mismatch", "lpmake.exe": "missing"},
+            )
+            network.assert_not_called()
+        original = valid.stat().st_ino
+        with patch.object(tools, "fetch", side_effect=lambda name, notify: self.files[name]) as get:
+            result, errors = tools.install(self.folder, "download")
+            self.assertFalse(errors)
+            self.assertEqual(result["lpmake.exe"].state, "ok")
+            self.assertEqual(broken.read_bytes(), b"old")
+            self.assertEqual(get.call_args.args[0], "lpmake.exe")
+            result, errors = tools.install(self.folder, "repair")
+            self.assertFalse(errors)
+            self.assertEqual(get.call_args.args[0], "cygwin1.dll")
+            self.assertEqual(get.call_count, 2)
+        self.assertEqual(set(self.states().values()), {"ok"})
+        self.assertEqual(valid.stat().st_ino, original)
+        self.assertEqual(set(p.name for p in self.folder.iterdir()), self.files.keys())
+
+    def test_bad_download_preserves_file_and_continues(self):
+        first = self.write("tools/avbtool.py", "old")
+        self.write("tools/cygwin1.dll", "bad")
+        with patch.object(tools, "fetch", side_effect=[b"corrupt", b"dll"]):
+            result, errors = tools.install(self.folder, "repair")
+        self.assertIn("SHA-256", errors["avbtool.py"])
+        self.assertEqual(first.read_bytes(), b"old")
+        self.assertEqual(result["cygwin1.dll"].state, "ok")
+        self.assertEqual(result["lpmake.exe"].state, "missing")
+        self.assertEqual(len(list(self.folder.iterdir())), 2)
+
+    def test_non_file_and_concurrent_edits_are_preserved(self):
+        (self.folder / "avbtool.py").mkdir()
+        p = self.write("tools/cygwin1.dll", "bad")
+
+        def edited(name, notify):
+            p.write_bytes(b"changed during download")
+            return self.files[name]
+
+        with patch.object(tools, "fetch", side_effect=edited) as fetch:
+            result, errors = tools.install(self.folder, "repair")
+            self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(result["avbtool.py"].state, "error")
+        self.assertIn("cygwin1.dll", errors)
+        self.assertEqual(p.read_bytes(), b"changed during download")
+
+    def test_progress_and_truncated_response(self):
+        data = b"x" * 200000
+        for size in (len(data), None, len(data) + 1):
+            stream = io.BytesIO(data)
+            stream.geturl = lambda: tools.AVB
+            stream.headers = {} if size is None else {"Content-Length": str(size)}
+            events = []
+            with patch.object(tools.urllib.request, "urlopen", return_value=stream):
+                if size and size > len(data):
+                    with self.assertRaisesRegex(ValueError, "200001"):
+                        tools.read(tools.AVB)
+                else:
+                    received = tools.read(tools.AVB, lambda *args: events.append(args))
+                    self.assertEqual(received, data)
+                    self.assertGreater(len(events), 1)
+                    self.assertEqual(events[-1], (len(data), size))
+
+    def test_locked_file_and_http_failure(self):
+        path = self.write("tools/avbtool.py", "old")
+        with (
+            patch.object(tools, "fetch", return_value=b"script"),
+            patch.object(tools.os, "replace", side_effect=PermissionError("in use")),
+        ):
+            result, errors = tools.install(self.folder, "repair")
+        self.assertEqual(path.read_bytes(), b"old")
+        self.assertIn("in use", errors[path.name])
+        self.assertEqual(result[path.name].state, "mismatch")
+        http_error = tools.urllib.error.HTTPError(tools.GO, 503, "Unavailable", {}, None)
+        with patch.object(tools, "fetch", side_effect=[http_error, b"exe"]):
+            result, errors = tools.install(self.folder, "download")
+        self.assertIn("HTTP 503", errors["cygwin1.dll"])
+        self.assertEqual(result["cygwin1.dll"].state, "missing")
+        self.assertEqual(result["lpmake.exe"].state, "ok")
+        self.assertEqual({f.name for f in self.folder.iterdir()}, {"avbtool.py", "lpmake.exe"})
+
+    def test_download_limits_and_archive_digest(self):
+        for url, length, error in (
+            ("http://example.invalid/", 2, "HTTPS"),
+            (tools.GO, tools.LIMIT + 1, "32 MiB"),
+            (tools.GO, 2, "payload archive"),
+        ):
+            stream = io.BytesIO(b"xx")
+            stream.geturl = lambda: url
+            stream.headers = {"Content-Length": str(length)}
+            with (
+                self.subTest(url=url, length=length),
+                patch.object(tools.urllib.request, "urlopen", return_value=stream),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                tools.fetch("payload-dumper-go.exe")
+
+    def test_cli_check_missing_dir_does_not_write(self):
+        self.folder.rmdir()
+        result = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(porter.APP / "fetch_tools.py"),
+             "--check", "--folder", str(self.folder)],
+            cwd=self.root,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        for name in porter.PIN:
+            self.assertIn(name + " missing", result.stdout.decode("utf8"))
+        self.assertFalse(self.folder.exists())
+
+    def test_desktop_setup(self):
+        import ui
+
+        root = ui.tk.Tk()
+        self.addCleanup(gc.collect)
+        self.addCleanup(root.destroy)
+        errors = []
+        root.report_callback_exception = lambda *args: errors.append(args)
+
+        def wait(condition):
+            end = time.monotonic() + 5
+            while not condition() and time.monotonic() < end and not errors:
+                root.update()
+                time.sleep(0.01)
+            self.assertEqual(errors, [])
+            self.assertTrue(condition())
+
+        self.write("tools/cygwin1.dll", "broken")
+        with patch.object(tools.urllib.request, "urlopen") as network:
+            app = ui.Window(root, True, list(map(str, self.folders)))
+            root.geometry("990x670")
+            wait(lambda: app.tool_states is not None)
+            network.assert_not_called()
+        self.assertEqual(app.scan["state"], "disabled")
+        for control in (app.download, app.repair):
+            self.assertTrue(control.winfo_ismapped())
+            self.assertEqual(control["state"], "normal")
+            self.assertGreaterEqual(control.winfo_width(), control.winfo_reqwidth())
+
+        resume = threading.Event()
+        self.addCleanup(resume.set)
+
+        def fail(name, progress):
+            progress(512, 1024)
+            resume.wait(5)
+            raise TimeoutError("timed out")
+
+        with patch.object(tools, "fetch", side_effect=fail):
+            app.download.invoke()
+            self.assertTrue(app.busy)
+            self.assertEqual(app.repair["state"], "disabled")
+            wait(lambda: "50%" in app.status["text"])
+            self.assertIn("[1/2]", app.status["text"])
+            self.assertEqual(app.bar["value"], 25)
+            resume.set()
+            wait(lambda: not app.busy)
+        self.assertIn("timed out", app.tool_errors["avbtool.py"])
+        self.assertTrue(any("timed out" in row.detail["text"] for row in app.listing.winfo_children()))
+        app.toggle()
+        with patch.object(tools, "fetch", side_effect=lambda name, notify: self.files[name]):
+            app.download.invoke()
+            wait(lambda: not app.busy)
+            self.assertEqual(app.download["state"], "disabled")
+            self.assertEqual(app.repair["state"], "normal")
+            app.repair.invoke()
+            wait(lambda: not app.busy)
+        self.assertEqual(app.scan["state"], "normal")
+        self.assertFalse(app.tool_errors)
+        self.assertIn("3/3", app.tool_summary["text"])
+        app.values[2].set(str(self.root / "different"))
+        self.assertEqual(app.scan["state"], "disabled")
+        wait(lambda: app.tool_states is not None)
+        self.assertEqual(app.download["state"], "normal")
+        self.assertEqual(app.repair["state"], "disabled")
+        self.assertFalse((self.root / "different").exists())
+        app.values[2].set("")
+        wait(lambda: app.tool_states is not None)
+        self.assertIn("folder", app.tool_errors)
+        self.assertEqual(app.download["state"], "disabled")
+        self.assertEqual(app.recheck["state"], "normal")
 
 
 class Metadata(Workspace):
@@ -237,7 +446,10 @@ class SessionTests(Workspace):
 
 
 class StartupIntegrity(Workspace):
-    protected = ("ui.py", "porter.py", "integrity.py", "startup.sig", "README.md", "README.zh-CN.md")
+    protected = (
+        "ui.py", "porter.py", "integrity.py", "startup.sig", "README.md", "README.zh-CN.md",
+        "fetch_tools.py", "tools.json",
+    )
 
     def setUp(self):
         super().setUp()
@@ -274,7 +486,7 @@ class StartupIntegrity(Workspace):
                     changes = [text.replace("self.watermark.pack(", "self.watermark.pack_forget(")]
                 elif name == "porter.py":
                     changes = [text.replace("STARTUP_NOTICE = verify_startup(APP)", 'STARTUP_NOTICE = ""')]
-                elif name == "integrity.py":
+                elif name in ("integrity.py", "fetch_tools.py", "tools.json"):
                     changes = [text + "\n# changed\n"]
                 else:
                     changes = ["invalid", "AA" + text[2:]]
@@ -305,7 +517,6 @@ class StartupIntegrity(Workspace):
         self.assertFalse((self.root / "changed.zip").exists())
 
     def test_both_launch_modes_exit_if_notice_removed(self):
-        shutil.copyfile(porter.APP / "tools.json", self.root / "tools.json")
         (self.root / "README.zh-CN.md").unlink()
         for args in ([], ["--zh", "a", "b", "c", "d"]):
             result = subprocess.run(
@@ -438,6 +649,8 @@ class Interface(unittest.TestCase):
             root = ui.tk.Tk()
         except (ImportError, RuntimeError) as exc:
             self.skipTest(str(exc))
+        # Dispose Tk variable cycles here, before later subprocess I/O threads run.
+        self.addCleanup(gc.collect)
         self.addCleanup(root.destroy)
         app = ui.Window(root, True)
         root.geometry("990x670+30+30")
