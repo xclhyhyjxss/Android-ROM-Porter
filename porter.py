@@ -42,7 +42,7 @@ class FirmwareError(RuntimeError):
 
 
 def settings(target, donor, tools, output, slots, modes, custom, compressed, *,
-             layout="", variants=None):
+             layout="", variants=None, target_only=False):
     from worker.ota_options import validate_selection
 
     variants = {} if variants is None else variants
@@ -60,19 +60,26 @@ def settings(target, donor, tools, output, slots, modes, custom, compressed, *,
         or len(set(modes)) != len(modes)
     ):
         raise ValueError("Invalid layout or output type")
-    if any(not str(p).strip() for p in (target, donor, tools, output)):
+    required = (target, tools, output) if target_only else (target, tools, output, donor)
+    if any(not str(p).strip() for p in required):
+        if target_only:
+            raise ValueError("请选择目标 A、工具和输出目录 / Select target A, tools and output")
         raise ValueError("Select both input folders, tools and output / 请选齐四个目录")
-    paths = [Path(p).resolve(strict=True) for p in (target, donor, tools, output)]
+    paths = [Path(p).resolve(strict=True) for p in required]
     if not all(p.is_dir() for p in paths):
         raise ValueError("Choose folders")
-    target, donor, tools, output = paths
-    if target.samefile(donor):
+    target, tools, output = paths[:3]
+    inputs = [target, tools, APP]
+    if not target_only:
+        donor = paths[3]
+        inputs.append(donor)
+    if not target_only and target.samefile(donor):
         raise ValueError("Use different input folders / 两个输入不能是同一目录")
-    if any(output.is_relative_to(p) for p in [target, donor, tools, APP]):
+    if any(output.is_relative_to(p) for p in inputs):
         raise ValueError("Choose a separate output folder outside the source and inputs")
     if isinstance(custom, str):
         custom = [n.strip() for n in custom.replace("，", ",").split(",") if n.strip()]
-    if "custom" not in modes:
+    if target_only or "custom" not in modes:
         custom = []
     if len(set(custom)) != len(custom) or any(
         not re.fullmatch("[a-zA-Z0-9_-]+", n) for n in custom
@@ -80,11 +87,12 @@ def settings(target, donor, tools, output, slots, modes, custom, compressed, *,
         raise ValueError("Invalid custom partition list. Enter names without .img")
     return dict(
         target=str(target),
-        donor=str(donor),
+        donor="" if target_only else str(donor),
+        target_only=bool(target_only),
         tools=str(tools),
         output=str(output),
         slots=slots,
-        modes=list(modes),
+        modes=[] if target_only else list(modes),
         custom=list(custom),
         compressed=bool(compressed),
         layout=layout or "",

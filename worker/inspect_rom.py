@@ -498,7 +498,8 @@ def prepare(config):
     STOCK.mkdir(exist_ok=True)
     (ROOT / "09_logs").mkdir(exist_ok=True)
     data = {}
-    for role in ("target", "donor"):
+    roles = ("target",) if config.get("target_only") else ("target", "donor")
+    for role in roles:
         variants = config.get("variants") if role == "target" else None
         layout_file = config.get("layout") if role == "target" else None
         source = {}
@@ -605,17 +606,89 @@ def compatibility(a, b, add):
             add("warn", "Layer SDK", str(obj["layer_sdks"]))
 
 
+def target_checks(a, layout, names_to_check, config, add):
+    if not layout and a["kind"] == "payload" and a["ota"].get("layout_supplied"):
+        add("block", "Layout", "Resolve companion requirements before applying LP metadata.",
+            "已读取原厂布局，请先核实附包和分组限制。")
+    elif not layout and a["kind"] == "payload":
+        add("block", "Layout",
+            "Select the matching factory super.img in OTA options, or provide super_layout.img.",
+            "请在「A · OTA 布局与附包」选择匹配的原厂 super.img，或提供 super_layout.img。分组上限不能代替物理容量。")
+    elif not layout:
+        add(
+            "block",
+            "Layout",
+            "Provide factory super.img or a full target OTA with matching LP metadata.",
+            "目标 A 需要原厂 super.img，或带匹配布局的全量 OTA。散装镜像仅支持分析。",
+        )
+    required = ["boot", "vbmeta", "vbmeta_system"]
+    missing_boot = [n for n in required if not (STOCK / (n + ".img")).is_file()]
+    if missing_boot:
+        add("block", "Boot set", "Missing target / 缺少目标文件 " + ", ".join(missing_boot))
+    elif a["kind"] == "payload":
+        try:
+            import sign
+
+            links = sign.companion_chains()
+            selected = a["ota"].get("selected", {})
+            if links and set(links) != set(selected):
+                names = ", ".join("vbmeta_" + k for k in sorted(links))
+                count = len(a["ota"].get("supplemental", []))
+                add("block", "AVB",
+                    f"Required: {names}. Found {count} archives. Select matching OEM/VGC variants.",
+                    f"目标 A 还依赖 {names}。找到 {count} 个附包，请按设备版本选择 OEM/VGC。")
+            if selected:
+                files = ", ".join(f"{v['file']} ({v['variant']})" for v in selected.values())
+                add("pass", "AVB", "Verified stock companions: " + files, "附包验签通过：" + files)
+                for issue in a["ota"].get("group_conflicts", []):
+                    detail = f"{issue['kind']} / {issue['group']} · {issue['main']:,} ≠ {issue['extra']:,}"
+                    add("block", "Layout", f"Main and companion limits differ (bytes): {detail}. Not merged.",
+                        f"主包与附包分组上限不同（字节），未合并。{detail}")
+                add("block" if "full" in config["modes"] else "warn", "OEM/VGC",
+                    "Only offline lite/custom output. Stock companion vbmeta is used for verification only. "
+                    "The installed device variant is unknown.",
+                    "仅支持离线精简或自定义输出。附包 vbmeta 仅用于验签，未核实设备实际变体。")
+        except Exception as exc:
+            add("block", "AVB", str(exc))
+    if not missing_boot and layout:
+        try:
+            import sign
+
+            sign.validate_inputs(list(names_to_check))
+            add(
+                "info",
+                "AVB",
+                "AVB chain topology supported. Output will be re-verified.",
+                "支持此 AVB 链结构，构建后重新验签。",
+            )
+        except Exception as exc:
+            add("block", "AVB", str(exc))
+    if (
+        not a["device"]
+        or not re.fullmatch(r"[a-zA-Z0-9_.-]+", a["device"])
+        or a["device"] in ("generic", "unknown", ".", "..")
+    ):
+        add("block", "Identity", "Cannot establish target product", "无法确定目标机设备代号")
+
+
 def evaluate(config):
     data = json.loads((REPORT / "probe.json").read_text("utf8"))
-    a, b = data["target"], data["donor"]
+    a, b = data["target"], data.get("donor")
     t, d = ROOT / "target", ROOT / "donor"
     findings = []
 
     def add(level, key, en, zh=None):
         findings.append([level, key, en, zh or en])
 
-    compatibility(a, b, add)
-    for role, obj in (("A", a), ("B", b)):
+    target_only = config.get("target_only", False)
+    if target_only:
+        add("info", "Target", f"{a['device'] or '?'} · Android {a['release'] or '?'} / API {a['sdk'] or '?'} · {a['abi'] or '?'}")
+        add("info", "Target HW", f"{a['platform'] or '?'} · vendor API {a['vendor_sdk'] or '?'} · kernel {a['kernel'] or '?'}")
+        add("info", "Images", ", ".join(f"{p} ({fmt})" for p, fmt in a["formats"].items()))
+    else:
+        compatibility(a, b, add)
+    sources = (("A", a),) if target_only else (("A", a), ("B", b))
+    for role, obj in sources:
         src = obj.get("source", {})
         if src.get("ofp"):
             add("info", "OFP", f"{role} · Unpacked OFP structure detected. Only standard images are read.",
@@ -641,14 +714,26 @@ def evaluate(config):
             members = ", ".join(n for g in ota_data["groups"].values() for n in g["members"])
             add("pass", "OTA", f"{role} · {count} partitions, extracted images verified · {members}",
                 f"{role} · 全量 OTA 共 {count} 个分区，已提取镜像校验通过 · {members}")
-    if "properties" in (a["kind"], b["kind"]):
-        roles = ", ".join(k for k, item in (("A", a), ("B", b)) if item["kind"] == "properties")
+    roles = ", ".join(k for k, item in sources if item["kind"] == "properties")
+    if roles:
         add(
             "block",
             "Images",
             f"{roles} · Only build.prop found. Select extracted IMAGES or a full OTA.",
             f"{roles} · 仅读取了 build.prop，请选择含实际系统镜像的 IMAGES 目录或全量 OTA。",
         )
+    lpfile = REPORT / "layout.json"
+    plan = {}
+    layout = json.loads(lpfile.read_text()) if lpfile.exists() else None
+    if target_only:
+        names = read_layout(layout) if layout else {}
+        if layout:
+            add("info", "Layout", f"LP {layout['version']} · {layout['bytes'] / GIB:.2f} GiB · "
+                + ", ".join(names))
+        target_checks(a, layout, names, config, add)
+        return dict(version="0.4.0-dev", target_only=True, checks=findings, inputs=data,
+                    slots="", modes=[], custom=[], plan={}, options=[], device_ready=False,
+                    can_build=False)
     levels, requested, kernels = aidl_summary(d / "meta", a["levels"])
     present = bool(a["levels"] and set(a["levels"]) <= set(levels))
     add(
@@ -703,9 +788,6 @@ def evaluate(config):
         "Offline only. Test key, boot, snapshots and root unverified. Do not flash.",
         "仅供离线研究。测试签名、启动、快照与 root 未实机验证，请勿刷入。",
     )
-    lpfile = REPORT / "layout.json"
-    plan = {}
-    layout = json.loads(lpfile.read_text()) if lpfile.exists() else None
     available = {p.stem for p in (t / "images").glob("*.img") if p.stem not in DATA}
     donor = {p.stem for p in (d / "images").glob("*.img")}
     if layout:
@@ -762,68 +844,7 @@ def evaluate(config):
             )
             if not fits and "product" not in plan:
                 add("block", "Capacity", "Insufficient super capacity", "目标 super 容量不足")
-    elif a["kind"] == "payload" and a["ota"].get("layout_supplied"):
-        add("block", "Layout", "Resolve companion requirements before applying LP metadata.",
-            "已读取原厂布局，请先核实附包和分组限制。")
-    elif a["kind"] == "payload":
-        add("block", "Layout",
-            "Select the matching factory super.img in Target OTA settings, or provide super_layout.img.",
-            "请在「A · OTA 布局与附包」选择匹配的原厂 super.img，或提供 super_layout.img。分组上限不能代替物理容量。")
-    else:
-        add(
-            "block",
-            "Layout",
-            "Provide factory super.img or a full target OTA with matching LP metadata.",
-            "目标 A 需要原厂 super.img，或带匹配布局的全量 OTA。散装镜像仅支持分析。",
-        )
-    required = ["boot", "vbmeta", "vbmeta_system"]
-    missing_boot = [n for n in required if not (STOCK / (n + ".img")).is_file()]
-    if missing_boot:
-        add("block", "Boot set", "Missing target / 缺少目标文件 " + ", ".join(missing_boot))
-    elif a["kind"] == "payload":
-        try:
-            import sign
-
-            links = sign.companion_chains()
-            selected = a["ota"].get("selected", {})
-            if links and set(links) != set(selected):
-                names = ", ".join("vbmeta_" + k for k in sorted(links))
-                count = len(a["ota"].get("supplemental", []))
-                add("block", "AVB",
-                    f"Required: {names}. Found {count} archives. Select matching OEM/VGC variants.",
-                    f"目标 A 还依赖 {names}。找到 {count} 个附包，请按设备版本选择 OEM/VGC。")
-            if selected:
-                files = ", ".join(f"{v['file']} ({v['variant']})" for v in selected.values())
-                add("pass", "AVB", "Verified stock companions: " + files, "附包验签通过：" + files)
-                for issue in a["ota"].get("group_conflicts", []):
-                    detail = f"{issue['kind']} / {issue['group']} · {issue['main']:,} ≠ {issue['extra']:,}"
-                    add("block", "Layout", f"Main and companion limits differ (bytes): {detail}. Not merged.",
-                        f"主包与附包分组上限不同（字节），未合并。{detail}")
-                add("block" if "full" in config["modes"] else "warn", "OEM/VGC",
-                    "Only offline lite/custom output. Stock companion vbmeta is used for verification only. "
-                    "The installed device variant is unknown.",
-                    "仅支持离线精简或自定义输出。附包 vbmeta 仅用于验签，未核实设备实际变体。")
-        except Exception as exc:
-            add("block", "AVB", str(exc))
-    if not missing_boot and layout:
-        try:
-            import sign
-
-            sign.validate_inputs(list(plan))
-            add(
-                "info",
-                "AVB",
-                "AVB chain topology supported. Output will be re-verified.",
-                "支持此 AVB 链结构，构建后重新验签。",
-            )
-        except Exception as exc:
-            add("block", "AVB", str(exc))
-    if (
-        not a["device"]
-        or not re.fullmatch(r"[a-zA-Z0-9_.-]+", a["device"])
-        or a["device"] in ("generic", "unknown", ".", "..")
-    ):
-        add("block", "Identity", "Cannot establish target product", "无法确定目标机设备代号")
+    target_checks(a, layout, plan, config, add)
     if "product" in available and b["formats"]["product"] == "absent":
         add("block", "product", "Donor product.img missing", "供体 B 未读取到 product.img，无法判断格式。")
     elif "product" in available and b["formats"]["product"] != "erofs":

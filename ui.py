@@ -339,9 +339,15 @@ class Window:
             entry.xview_moveto(1)
             self.controls.extend([browse, entry])
             if i == 0:
-                self.ota_button = button(form, self.ota_caption(), self.ota_dialog)
-                self.ota_button.pack(fill="x", pady=(4, 0))
-                self.controls.append(self.ota_button)
+                actions = box(form)
+                actions.pack(fill="x", pady=(4, 0))
+                self.inspect = button(actions, tr("Inspect A", "单独检查 A"),
+                                      lambda: self.run(None, target_only=True))
+                self.inspect.pack(side="right", padx=(4, 0))
+                self.ota_button = button(actions, self.ota_caption(), self.ota_dialog)
+                self.ota_button.configure(font=("Microsoft YaHei UI", 9, "bold"), padx=5)
+                self.ota_button.pack(side="left", fill="x", expand=True)
+                self.controls.extend([self.ota_button, self.inspect])
         label(
             form,
             tr("Output layout   ·   independent ZIPs", "输出槽位   ·   两槽分别打包"),
@@ -472,7 +478,7 @@ class Window:
 
     def ota_caption(self):
         count = len(self.variants) + bool(self.layout_file)
-        return self.tr("Target OTA settings…", "A · OTA 布局与附包…") + (f"  ({count})" if count else "")
+        return self.tr("OTA options…", "A · OTA 布局与附包") + (f" ({count})" if count else "")
 
     def ota_dialog(self):
         from worker.ota_options import TYPES, candidates
@@ -706,11 +712,14 @@ class Window:
             fg=MUTED if waiting else TEAL if ready else RED,
         )
         self.scan.config(state="normal" if ready and not self.busy else "disabled")
+        self.inspect.config(state="normal" if ready and not self.busy else "disabled")
         self.recheck.config(state="disabled" if self.busy or waiting else "normal")
         self.download.config(state="normal" if "missing" in states and not self.busy else "disabled")
         self.repair.config(state="normal" if "mismatch" in states and not self.busy else "disabled")
         if ready or self.report is not None:
             self.section.config(text=tr("02    Compatibility report", "02    兼容性报告"))
+            if self.report and self.report.get("target_only"):
+                self.section.config(text=tr("02    Target A inspection", "02    目标机 A 检查报告"))
             self.tool_actions.pack_forget()
             return False
         self.section.config(text=tr("02    Dependencies", "02    工具依赖"))
@@ -798,7 +807,7 @@ class Window:
                     tr("Target hardware", "目标硬件"),
                     "super.img  /  payload.bin",
                     tr(
-                        "For a full OTA, choose a matching factory layout and any required companions in Target OTA settings.",
+                        "For a full OTA, choose a matching factory layout and any required companions in OTA options.",
                         "选择全量 OTA 后，可在「A · OTA 布局与附包」指定匹配的原厂布局和所需变体。",
                     ),
                 ),
@@ -844,8 +853,14 @@ class Window:
                 "构建已阻断，请核对不匹配的固件或缺少的工具。",
             )
         )
-        self.banner.config(bg="#ffefe7")
-        self.banner_text.config(text=text, bg="#ffefe7", fg=RED)
+        if self.report.get("target_only"):
+            text = tr("A only. Add a donor and analyze compatibility before building.",
+                      "仅检查了目标机 A。需要构建时，请选择供体 B 并重新检查兼容性。")
+            self.banner.config(bg=BG)
+            self.banner_text.config(text=text, bg=BG, fg=INK)
+        else:
+            self.banner.config(bg="#ffefe7")
+            self.banner_text.config(text=text, bg="#ffefe7", fg=RED)
         self.status.config(
             text=tr(
                 "Checks complete. See the report before continuing.", "检查完成。请先阅读右侧报告。"
@@ -873,7 +888,7 @@ class Window:
         filename = filedialog.asksaveasfilename(
             parent=self.root,
             defaultextension=".json",
-            initialfile="compatibility.json",
+            initialfile="target-inspection.json" if self.report.get("target_only") else "compatibility.json",
             filetypes=[("JSON", "*.json")],
         )
         if filename:
@@ -899,7 +914,7 @@ class Window:
             self.bar.stop()
             self.bar.config(mode="determinate", value=0)
 
-    def run(self, answers):
+    def run(self, answers, target_only=False):
         if self.busy or not self.tools_ready():
             return
         self.set_busy(True)
@@ -918,7 +933,8 @@ class Window:
             try:
                 if answers is None:
                     self.discard()
-                    cfg = porter.settings(*args, [mode], custom, compressed, layout=layout, variants=variants)
+                    cfg = porter.settings(*args, [mode], custom, compressed, layout=layout,
+                                          variants=variants, target_only=target_only)
                     self.session = porter.Session(cfg)
                     result = self.session.analyze(send)
                     self.messages.put(("report", result))

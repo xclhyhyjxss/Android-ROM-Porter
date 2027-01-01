@@ -327,6 +327,17 @@ def integration():
             finally:
                 ota.close()
             extended = dict(cfg, target=str(root / "with-extra"), modes=["lite"], slots="a")
+            single = porter.Session(porter.settings(root / "ota", "", tools, root / "out",
+                                    "a", ["lite"], "", False, layout=root / "stock/super.img",
+                                    target_only=True))
+            try:
+                one = single.analyze()
+                assert list(one["inputs"]) == ["target"] and one["target_only"]
+                assert one["inputs"]["target"]["device"] == "coral_test"
+                assert not one["can_build"] and not one["plan"] and single.folder is None
+                print("PASS target-only inspection with separate layout, no donor or output images")
+            finally:
+                single.close()
             supplement = porter.Session(extended)
             try:
                 r = supplement.analyze()

@@ -529,6 +529,24 @@ class Metadata(Workspace):
             self.assertFalse(r["can_build"])
             self.assertIn("Images", [k for level, k, *_ in r["checks"] if level == "block"])
 
+    def test_target_only_does_not_require_or_invent_a_donor(self):
+        self.write("target-firmware/build.prop", "ro.build.version.sdk=37\nro.product.cpu.abi=arm64-v8a\n")
+        self.write("target-firmware/ofp_version.txt", "1")
+        self.write("target-firmware/IMAGES/super.0.img", "fragment")
+        a, _, tools, out = self.folders
+        cfg = porter.settings(a, "", tools, out, "a", ["lite"], "", False, target_only=True)
+        with patch.multiple(rom, ROOT=self.root, REPORT=self.root / "report", STOCK=self.root / "stock"):
+            rom.prepare(cfg)
+            r = rom.evaluate(cfg)
+        self.assertEqual(list(r["inputs"]), ["target"])
+        self.assertEqual(r["inputs"]["target"]["sdk"], "37")
+        self.assertTrue(r["target_only"])
+        self.assertFalse(r["can_build"] or r["device_ready"] or r["plan"] or r["options"])
+        self.assertFalse((self.root / "donor").exists())
+        self.assertTrue(any("super.0.img" in zh for *_, zh in r["checks"]))
+        with self.assertRaises(ValueError):
+            porter.settings(a, "", tools, out, "a", ["lite"], "", False)
+
     def test_ambiguous_directory(self):
         for d in ("a", "b"):
             self.write(d + "/images/super.img", "placeholder")
@@ -891,6 +909,8 @@ class Interface(unittest.TestCase):
             self.assertEqual(app.variants, {"oem": "oem_LOCAL.zip", "vgc": "vgc_LOCAL.zip"})
             self.assertEqual(app.layout_file, str(target / "super.img"))
             app.toggle()
+            root.update()
+            self.assertGreaterEqual(app.ota_button.winfo_width(), app.ota_button.winfo_reqwidth())
             app.ota_button.invoke()
             root.update()
             popup = next(w for w in root.winfo_children() if isinstance(w, ui.tk.Toplevel))

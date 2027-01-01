@@ -21,8 +21,11 @@ def snapshot():
 def scan(config):
     prepare(config)
     report = evaluate(config)
-    step("Recording the staged image set")
-    report["snapshot"] = snapshot()
+    if report["can_build"]:
+        step("Recording the staged image set")
+        report["snapshot"] = snapshot()
+    else:
+        report["snapshot"] = {}
     (ROOT / "review.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8"
     )
