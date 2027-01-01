@@ -4,7 +4,7 @@
 >
 > 本项目永久免费开源，如有倒卖，请联系作者喵
 
-**v0.3.0 · Windows x64 · Offline research tool · [简体中文](README.zh-CN.md)**
+**v0.4.0-dev · Windows x64 · Offline research tool · [简体中文](README.zh-CN.md)**
 
 Use a target phone’s factory firmware as the hardware base and a donor ROM as the Android framework source. The app reads both builds, checks whether it can assemble the selected layout, and writes local ZIP64 archives. Device support depends on the partition layout, filesystems and AVB chain.
 
@@ -24,12 +24,27 @@ Only the download and repair actions contact GitHub. The app shows the file name
 
 The source ZIP contains no firmware or third-party binaries. For command-line setup, run `py -3 -B -X utf8 fetch_tools.py --check` from the source folder. Use `--download` or `--repair` in place of `--check` for the corresponding action. See [tool setup](THIRD_PARTY.md) for folder selection and exit status.
 
+## Inspect one package
+
+Choose the target A directory, tools and output. Click **Inspect A** to inspect the target without a donor. Save the results as `target-inspection.json`. The app removes staging after inspection and keeps builds disabled. Once you have B, run **Analyze compatibility** for a two-package `compatibility.json` report.
+
+Select the folder containing the images or a parent with a single `image` or `images` directory. When several candidates exist, select the intended image directory directly. An unpacked OFP folder can contain `ofp_version.txt`, `IMAGES` and `SYSTEM`. The app reads standard images and properties. It does not decrypt OFP files, concatenate split images or run vendor scripts. A property-only folder supports version inspection.
+
+Empty and all-zero input images are rejected. For an additional check, supply a trusted `SHA256SUMS` or `SHA256SUMS.txt` alongside images or in the selected parent. Each line should contain a SHA-256 digest and relative filename. The report distinguishes matches, unlisted images and unrecognized vendor inventories. `all_files_checksum.txt` is used only if it follows this format. A matching local inventory cannot establish origin.
+
+## Full OTA targets
+
+1. Select the folder containing `payload.bin`. Preserve its properties, metadata and companions. Extracted images are checked against their lengths and SHA-256 hashes in the OTA manifest. When `payload_properties.txt` is present the payload and metadata must match it.
+2. Under **OTA options**, select a raw or sparse factory `super.img` from the same device model and build. Only its LP metadata is used. Alternatively select `super_layout.img` or leave the field blank to look for it beside the payload. This raw prefix starts at byte zero and includes both geometry copies and every metadata slot. Group limits alone cannot determine physical capacity. A matching layout cannot prove device identity.
+3. If the report requires `vbmeta_oem` or `vbmeta_vgc`, choose the matching `oem_zip` companions from that OTA. Leave them blank if the device variant is unknown. The supported complete-replacement companions must pass package inventory, metadata, partition hash, chain key and AVB tree checks. Conflicting group limits block merging even after successful signature verification.
+4. Companion builds are restricted to offline lite or custom archives. Companion vbmeta images are used only for verification. Main payloads must be full updates. A missing layout, mismatched system API or unsupported chain blocks assembly. Do not flash experimental outputs.
+
 ## What can be inspected or built
 
 | Source | Target | Donor |
 | --- | --- | --- |
 | Factory directory with one sparse or raw `super.img` | Build when the boot set, layout and AVB checks pass | Supported for compatible logical images |
-| Extracted full OTA with `payload.bin` | Inspect | Supported for compatible full payloads |
+| Extracted full OTA with `payload.bin` | Inspect or build with matching LP metadata and compatible inputs | Supported for compatible full payloads |
 | Directory of raw logical images starting with `system.img` or a consistent slot suffix | Inspect | Supported when all required images and AVB descriptors are present |
 | System `build.prop` or expanded property tree | Version inspection | Version inspection |
 

@@ -1,4 +1,4 @@
-# Maintainer notes for v0.3.0
+# Maintainer notes for v0.4.0-dev
 
 ## Architecture
 
@@ -12,6 +12,16 @@
 
 ## Verification
 
+### Stock inputs
+
+- `worker/firmware.py` classifies unpacked vendor structures and compares only the files the app already selected. Paths from checksum inventories are lookup keys and are never opened. Avoid claiming support for proprietary files based on directory names alone.
+- `worker/ota.py` reads the bounded subset of the update manifest used here. The primary payload must be a full update. Only the dedicated companion reader accepts the observed minor 9 partial packages with a single contiguous REPLACE per partition. No source operations, extra partitions or alternative updates are allowed there.
+- `worker/ota_options.py` lists local candidates without opening ZIPs. `worker/supplements.py` checks selected siblings against the outer inventory and metadata, validates payload properties and extracts only the expected data and vbmeta pair. An inventory digest, including legacy SHA-1 entries, only checks consistency. The original trust anchor and installed variant remain unknown. The worker checks the embedded parent signature, matches the child key and verifies the child tree with the pinned avbtool. Keep companion vbmeta out of the writer and the full archive policy.
+- A raw LP prefix must include at least `12288 + 2 * metadata_size * slots` bytes, end no later than the first logical sector, align to 4096 bytes and fit the 128 MiB limit. A separate factory super can also supply metadata without staging its contents. The report records a digest of the parsed layout before the OTA contents are mapped. Do not derive device geometry from group ceilings.
+- `target_only=True` skips B, returns an inspection report with no plan and closes its working directory. Blocked scans and inspections have no build snapshot. All buildable combinations still require a sealed request, a staged snapshot and fresh validation.
+
+### Running tests
+
 Run on an interactive Windows x64 desktop with Python 3.10 or 3.11, Tk and Git for Windows in its default location. Startup, both suites and source packaging use the bundled OpenSSL for offline verification. The second suite also requires the six pinned dependencies in the adjacent `tools` folder.
 
 Keep `startup.sig` with its matching `ui.py`, `porter.py`, `integrity.py`, `fetch_tools.py`, `tools.json` and both README files. The ECDSA P-256 signature covers the SHA-256 digests of the UI, orchestrator, verifier and shared notice immediately below each README heading. The signed verifier also pins the downloader and manifest in `TOOL_SOURCES`. After reviewing changes to either file, update its digest using UTF-8 text with LF line endings and no BOM. Changes to signed components require a fresh signature from the maintainer. Other documentation edits do not require signing. Only public verification material belongs in the repository.
@@ -23,12 +33,14 @@ py -3 -B -X utf8 test_fixture.py
 
 The first command exercises property parsing, ABI and API gating, VINTF names, service labels, capacity, path and selection checks, acknowledgements, session invalidation, the desktop form, installer preflight with simulated responses, altered files and source reproducibility. The second builds artificial x86_64 API 35 EROFS images, a signed AVB set and a sparse A/B super. It builds all six slot and mode variants, verifies extracted full archives offline, checks custom image provenance, inspects a raw super and rejects an API 34 donor. Artificial images contain no functional Android system. The fixture calls the internal offline compiler without making user acknowledgements. Never run these tests with Python optimization enabled because the fixture uses assertions.
 
+The OTA fixture also checks a raw prefix, external raw and sparse references, a missing layout, a single-target scan and an invalid donor. The artificial OEM chain tests an exact stock partition readback and rejects missing choices, different group ceilings, altered trees and full archives.
+
 Before extending support, test at least one permitted stock input for each layout and filesystem. Compare `analysis.json` with independent stock metadata and check every retained partition hash. HAL matching here compares names only. It does not resolve version ranges, instances, SKU overrides, kernel configuration or SELinux rules. Record device testing separately. Do not infer runtime support from archive verification.
 
 ## Source release
 
 1. Keep private tools, QA reports, devices, keys and firmware outside the source tree. Review `THIRD_PARTY.md` and any changes to `tools.json`. Re-run both suites and inspect the release allowlist.
-2. Run `py -3 -B release_source.py`. The script writes `Android-ROM-Porter-v0.3.0-source.zip` one level above this directory and refuses to overwrite an existing release. It includes only allowlisted UTF-8 files, uses fixed ZIP metadata, checks the ZIP and prints its SHA-256.
+2. Run `py -3 -B release_source.py`. The script writes `Android-ROM-Porter-v0.4.0-dev-source.zip` one level above this directory and refuses to overwrite an existing release. It includes only allowlisted UTF-8 files, uses fixed ZIP metadata, checks the ZIP and prints its SHA-256.
 3. Extract the ZIP into a clean workspace. Run the first suite again and compare the rebuilt ZIP hash on the same Python and zlib versions. Keep the checksum with the release. Review source license notices and publish no device files, test packages or credentials.
 
 For local development use a writable NTFS path. Normal completion, blocked scans, configuration changes and normal shutdown remove staging. A crash can leave temporary data and a key. Verify that all workers have stopped, identify the specific abandoned `.porter-*` directory and remove only that directory. Never run a blanket cleanup on the output volume.
