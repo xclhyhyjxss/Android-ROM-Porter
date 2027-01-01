@@ -392,6 +392,56 @@ class Metadata(Workspace):
         with self.assertRaisesRegex(ValueError, "多个"):
             rom.location(self.root)
 
+    def test_ofp_split_directory_diagnostic(self):
+        self.write("ofp_version.txt", "1")
+        self.write("IMAGES/super.0.img", "fragment")
+        self.write("IMAGES/super.1.img", "fragment")
+        with self.assertRaisesRegex(ValueError, "OFP.*super.0.img"):
+            rom.location(self.root)
+        self.write("build.prop", "ro.build.version.sdk=37")
+        self.assertEqual(rom.location(self.root), (self.root, "build.prop"))
+        self.assertEqual(rom.firmware.describe(self.root, self.root)["fragments"],
+                         ["super.0.img", "super.1.img"])
+
+    def test_loose_checksums_reject_nonzero_wrong_image(self):
+        donor = self.folders[1]
+        path = self.write("donor-firmware/IMAGES/system.img", "changed content")
+        self.write("donor-firmware/ofp_version.txt", "1")
+        self.write("donor-firmware/SHA256SUMS.txt", "ab" * 32 + "  IMAGES/system.img\n")
+        with patch.object(rom, "ROOT", self.root), self.assertRaisesRegex(
+            ValueError, "供体.*system.img.*SHA-256"
+        ):
+            rom.read_rom(donor, "donor")
+        self.assertFalse((self.root / "donor/images/system.img").exists())
+        self.assertEqual(path.read_text(), "changed content")
+
+    def test_loose_manifest_and_partial_coverage(self):
+        donor = self.folders[1]
+        system = self.write("donor-firmware/IMAGES/system.img", "verified")
+        self.write("donor-firmware/IMAGES/vendor.img", "unlisted")
+        self.write("donor-firmware/ofp_version.txt", "1")
+        self.write("donor-firmware/SHA256SUMS.txt", porter.sha(system).upper() + " *IMAGES\\system.img\n")
+        self.write("donor-firmware/all_files_checksum.txt", "proprietary format\n")
+        source = {}
+        with patch.object(rom, "ROOT", self.root):
+            kind, _, _ = rom.read_rom(donor, "donor", source=source)
+        self.assertEqual(kind, "loose")
+        self.assertTrue(source["ofp"])
+        self.assertEqual(source["verified"], ["system.img"])
+        self.assertEqual(source["unchecked"], ["vendor.img"])
+        self.assertEqual(source["unknown_manifests"], ["all_files_checksum.txt"])
+
+    def test_bad_manifest_entries_and_unpacked_input(self):
+        folder = self.folders[1]
+        self.write("donor-firmware/unexpanded.ofp", "placeholder")
+        with self.assertRaisesRegex(ValueError, "OFP"):
+            rom.location(folder)
+        line = "cc" * 32 + "  system.img\n"
+        for value in ("invalid", line + line, "aa" * 32 + "  ../system.img\n"):
+            self.write("donor-firmware/SHA256SUMS", value)
+            with self.assertRaises(ValueError):
+                rom.firmware.checksums(folder, folder, {})
+
     def test_zero_image_identifies_role(self):
         self.write("donor-firmware/system.img", "\0" * 8192)
         with patch.object(rom, "ROOT", self.root), self.assertRaisesRegex(

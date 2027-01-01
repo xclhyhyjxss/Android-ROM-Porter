@@ -9,6 +9,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import firmware
 import ota
 import supplements
 from super_lp import BIN, REPORT, ROOT, STOCK, check, metadata_prefix, parts
@@ -104,7 +105,8 @@ def location(root):
         for n in ("system/system/build.prop", "system/build.prop", "build.prop")
     ):
         return root, "build.prop"
-    check(choices, "未找到系统镜像 / Select a folder with super.img, payload.bin or system.img")
+    if not choices:
+        raise ValueError(firmware.missing(root))
     check(len(choices) == 1, "检测到多个固件目录，请直接选择一个 / Multiple ROMs: " +
           ", ".join(str(folder) for folder, _ in choices[:4]))
     return choices[0]
@@ -147,10 +149,17 @@ def read_layout(info):
     return active
 
 
-def read_rom(root, role, variants=None, layout_file=None):
+def read_rom(root, role, variants=None, layout_file=None, source=None):
     label = "目标机 A / Target" if role == "target" else "供体机 B / Donor"
+    source = {} if source is None else source
+    root = root.parent if root.is_file() else root
     try:
-        folder, name = location(root)
+        if (variants or layout_file) and (root / "payload.bin").is_file():
+            folder, name = root, "payload.bin"
+        else:
+            folder, name = location(root)
+        source.update(firmware.describe(root, folder))
+        expected = firmware.checksums(root, folder, source) if name.endswith(".img") else {}
     except ValueError as exc:
         raise ValueError(f"{label} · {root} · {exc}") from exc
     if variants or layout_file:
@@ -170,6 +179,10 @@ def read_rom(root, role, variants=None, layout_file=None):
     def add(p):
         user_file(p)
         inputs[p.name] = digest(p, label if p.suffix.lower() == ".img" else None)
+        if p.name.casefold() in expected:
+            check(inputs[p.name] == expected[p.name.casefold()],
+                  f"{label} · {p.name} · SHA-256 不匹配，请核对版本并重新解包 / Checksum mismatch")
+            source.setdefault("verified", []).append(p.name)
 
     def copy(p, dest):
         add(p)
@@ -278,6 +291,10 @@ def read_rom(root, role, variants=None, layout_file=None):
     elif not (out / "vbmeta_system.img").exists() and (folder / "vbmeta_system.img").exists():
         copy(folder / "vbmeta_system.img", out / "vbmeta_system.img")
     check((out / "system.img").is_file(), "Missing system partition")
+    if kind in ("loose", "super"):
+        source["unchecked"] = sorted(
+            n for n in inputs if n.endswith(".img") and n.casefold() not in expected
+        )
     return kind, info, inputs
 
 
@@ -484,10 +501,11 @@ def prepare(config):
     for role in ("target", "donor"):
         variants = config.get("variants") if role == "target" else None
         layout_file = config.get("layout") if role == "target" else None
-        kind, layout, hashes = read_rom(Path(config[role]), role, variants, layout_file)
+        source = {}
+        kind, layout, hashes = read_rom(Path(config[role]), role, variants, layout_file, source)
         step(role + " / reading build.prop, VINTF, SELinux")
         obj = collect(role)
-        obj.update(kind=kind, hashes=hashes)
+        obj.update(kind=kind, hashes=hashes, source=source)
         if kind == "payload":
             obj["ota"] = json.loads((ROOT / role / "ota.json").read_text("utf8"))
         data[role] = obj
@@ -598,6 +616,25 @@ def evaluate(config):
 
     compatibility(a, b, add)
     for role, obj in (("A", a), ("B", b)):
+        src = obj.get("source", {})
+        if src.get("ofp"):
+            add("info", "OFP", f"{role} · Unpacked OFP structure detected. Only standard images are read.",
+                f"{role} · 检测到 OFP 解包目录，仅识别标准镜像与属性文件。")
+        if src.get("fragments") and obj["kind"] == "properties":
+            names = ", ".join(src["fragments"])
+            add("block", "Images", f"{role} · Split images are unsupported: {names}",
+                f"{role} · 检测到分卷 {names}，请提供完整系统镜像。")
+        if src.get("verified"):
+            names = ", ".join(src["verified"])
+            add("pass", "SHA-256", f"{role} · Matches local inventory: {names}",
+                f"{role} · 以下文件与本地清单一致：{names}")
+        if src.get("unknown_manifests"):
+            add("warn", "SHA-256", f"{role} · Unrecognized all_files_checksum.txt format.",
+                f"{role} · 无法识别 all_files_checksum.txt 的格式，未用它校验。")
+        if src.get("unchecked") and (src.get("manifests") or obj["kind"] == "loose"):
+            names = ", ".join(src["unchecked"])
+            add("warn", "SHA-256", f"{role} · No reference digest for {names}. Check the stock files.",
+                f"{role} · 缺少以下文件的参考摘要，请核对原包：{names}")
         if "ota" in obj:
             ota_data = obj["ota"]
             count = len(ota_data["partitions"])

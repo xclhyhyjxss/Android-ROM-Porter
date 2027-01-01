@@ -30,6 +30,7 @@ SOURCES = (
     "test_fixture.py",
     "worker/build.py",
     "worker/inspect_rom.py",
+    "worker/firmware.py",
     "worker/ota.py",
     "worker/ota_options.py",
     "worker/supplements.py",
