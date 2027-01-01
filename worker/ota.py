@@ -151,23 +151,29 @@ def apply_layout(layout, manifest):
     groups = manifest["groups"]
     check(groups and bool(layout["flags"] & 1) == manifest["snapshot"],
           "OTA 与原厂布局的快照设置不符 / OTA snapshot mismatch")
-    check(layout["flags"] in (0, 1) and layout["groups"][0]["name"] == "default",
+    check(layout["flags"] in (0, 1) and layout["groups"] and layout["groups"][0]["name"] == "default",
           "Unsupported LP flags or groups")
     limits = {g["name"]: g["max_bytes"] for g in layout["groups"][1:]}
     expected = {g + s: v["max_bytes"] for g, v in groups.items() for s in ("_a", "_b")}
     check(limits == expected and len(limits) == len(layout["groups"]) - 1 and all(limits.values()),
           "OTA 与原厂分组容量不符 / OTA group limits mismatch")
+    check(not layout["alignment_offset"] and not layout["groups"][0]["max_bytes"]
+          and all(not g["flags"] for g in layout["groups"]),
+          "不支持此 LP 分组标志或偏移量 / Unsupported LP group flags or offset")
     members = {n: g for g, v in groups.items() for n in v["members"]}
     parts = layout["partitions"]
     check(members and set(parts) == {n + s for n in members for s in ("_a", "_b")},
           "OTA 与原厂分区列表不符 / OTA partition list mismatch")
     for n, group in members.items():
+        check(not (parts[n + "_a"]["size"] and parts[n + "_b"]["size"]),
+              "原厂布局两个槽位都有数据 / Both slots populated: " + n)
         entry = manifest["partitions"][n]
         check(entry["bytes"] % layout["block_size"] == 0, "Unaligned OTA partition: " + n)
         for suffix in ("_a", "_b"):
             p = parts[n + suffix]
             check(p["attr"] == 1 and p["group"] == group + suffix, "OTA group mismatch: " + n)
             p.update(size=entry["bytes"] if suffix == "_a" else 0, ranges=[])
+            p.pop("sha256", None)
             if suffix == "_a":
                 p["sha256"] = entry["sha256"]
     return layout

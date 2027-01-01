@@ -37,7 +37,22 @@ def verify_tools(tools):
             raise ValueError("Missing or unverified tool / 工具缺失或校验失败: " + n)
 
 
-def settings(target, donor, tools, output, slots, modes, custom, compressed):
+class FirmwareError(RuntimeError):
+    """Expected scan failure with a message suitable for the desktop."""
+
+
+def settings(target, donor, tools, output, slots, modes, custom, compressed, *,
+             layout="", variants=None):
+    from worker.ota_options import validate_selection
+
+    variants = {} if variants is None else variants
+    validate_selection(variants)
+    if layout:
+        file = Path(layout)
+        if (file.name.lower() not in ("super.img", "super_layout.img") or file.is_symlink()
+                or not file.is_file()):
+            raise ValueError("请选择原厂布局文件 / Select super.img or super_layout.img")
+        layout = str(file.resolve(strict=True))
     if (
         slots not in ("a", "b", "ab")
         or not modes
@@ -72,6 +87,8 @@ def settings(target, donor, tools, output, slots, modes, custom, compressed):
         modes=list(modes),
         custom=list(custom),
         compressed=bool(compressed),
+        layout=layout or "",
+        variants=dict(variants),
     )
 
 
@@ -138,7 +155,10 @@ class Session:
                 if line.startswith(">> "):
                     notify(line.strip())
                 tail = (tail + [line.rstrip()])[-12:]
-            if child.wait():
+            code = child.wait()
+            if code == 2 and tail and tail[-1].startswith("!! "):
+                raise FirmwareError(json.loads(tail[-1][3:]))
+            if code:
                 raise RuntimeError("\n".join(tail))
 
     def analyze(self, notify=print):

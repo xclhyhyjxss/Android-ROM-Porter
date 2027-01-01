@@ -31,6 +31,7 @@ SOURCES = (
     "worker/build.py",
     "worker/inspect_rom.py",
     "worker/ota.py",
+    "worker/ota_options.py",
     "worker/supplements.py",
     "worker/exports.py",
     "flash_package.py",

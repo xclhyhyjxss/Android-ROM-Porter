@@ -112,11 +112,13 @@ def location(root):
 
 def read_layout(info):
     active = {}
+    stems = set()
     for name, part in info["partitions"].items():
         if not part["size"]:
             continue
         base = re.sub("_[ab]$", "", name)
-        check(base not in active, "Both slots populated. Use a factory super without snapshots")
+        check(base.lower() not in stems, "Both slots populated. Use a factory super without snapshots")
+        stems.add(base.lower())
         forbidden = DATA | {
             "efs",
             "nvram",
@@ -130,6 +132,8 @@ def read_layout(info):
             "modem",
             "radio",
             "super",
+            "vbmeta_oem",
+            "vbmeta_vgc",
             "frp",
             "persistbak",
         }
@@ -143,15 +147,16 @@ def read_layout(info):
     return active
 
 
-def read_rom(root, role, variants=None):
+def read_rom(root, role, variants=None, layout_file=None):
     label = "目标机 A / Target" if role == "target" else "供体机 B / Donor"
     try:
         folder, name = location(root)
     except ValueError as exc:
         raise ValueError(f"{label} · {root} · {exc}") from exc
-    if variants:
+    if variants or layout_file:
         check(role == "target" and name == "payload.bin",
-              "只有目标 A 全量 OTA 可选附包 / Companions require a full target OTA")
+              "布局与附包需要目标 A 为全量 OTA / Select a full target OTA for these options")
+    if variants:
         supplements.validate_selection(variants)
         check(set(variants.values()) <= set(supplements.candidates(folder)),
               "请重新选择目标 A 的附包 / Companion not found under target oem_zip")
@@ -235,12 +240,21 @@ def read_rom(root, role, variants=None):
                 step("target / 核对 OEM/VGC 附包及 AVB / verifying selected companions")
                 supplements.stage(folder, variants, manifest, out, inputs)
                 dynamic.update(variants)
-        template = folder / "super_layout.img"
+        template = Path(layout_file) if layout_file else folder / "super_layout.img"
+        check(not layout_file or template.is_file(), "原厂布局不存在 / Missing layout file")
         if role == "target" and template.exists():
-            add(template)
-            layout = metadata_prefix(template)
-            check(inputs[template.name] == digest(template), "LP metadata changed")
-            manifest["layout_supplied"] = True
+            user_file(template)
+            step("target / 读取原厂布局 / LP metadata: " + template.name)
+            if template.name.lower() == "super_layout.img":
+                layout = metadata_prefix(template)
+            else:
+                check(template.name.lower() == "super.img", "Expected super.img or super_layout.img")
+                layout = parts(template)
+            # Snapshot the actual metadata used for planning, never external partition contents.
+            inputs["lp_metadata.json"] = hashlib.sha256(
+                json.dumps(layout, sort_keys=True).encode()
+            ).hexdigest()
+            manifest["layout_supplied"] = template.name
             import sign
 
             waiting = not variants and (STOCK / "vbmeta.img").exists() and sign.companion_chains()
@@ -469,7 +483,8 @@ def prepare(config):
     data = {}
     for role in ("target", "donor"):
         variants = config.get("variants") if role == "target" else None
-        kind, layout, hashes = read_rom(Path(config[role]), role, variants)
+        layout_file = config.get("layout") if role == "target" else None
+        kind, layout, hashes = read_rom(Path(config[role]), role, variants, layout_file)
         step(role + " / reading build.prop, VINTF, SELinux")
         obj = collect(role)
         obj.update(kind=kind, hashes=hashes)
@@ -658,6 +673,11 @@ def evaluate(config):
     donor = {p.stem for p in (d / "images").glob("*.img")}
     if layout:
         active = read_layout(layout)
+        if a["kind"] == "payload":
+            source = a["ota"]["layout_supplied"]
+            add("pass", "Layout",
+                f"{source} · LP geometry and partition groups match. Confirm the model and build.",
+                f"{source} · 布局和分区分组校验通过，仍需确认机型与原厂版本。")
         available = set(active)
         paired = all(
             n + "_a" in layout["partitions"] and n + "_b" in layout["partitions"] for n in active
@@ -710,8 +730,8 @@ def evaluate(config):
             "已读取原厂布局，请先核实附包和分组限制。")
     elif a["kind"] == "payload":
         add("block", "Layout",
-            "Target OTA needs a matching raw LP metadata prefix (super_layout.img) beside payload.bin.",
-            "目标 A 已识别为全量 OTA。缺少同机型原厂 super_layout.img 布局，不能从分组上限推算物理容量。")
+            "Select the matching factory super.img in Target OTA settings, or provide super_layout.img.",
+            "请在「A · OTA 布局与附包」选择匹配的原厂 super.img，或提供 super_layout.img。分组上限不能代替物理容量。")
     else:
         add(
             "block",

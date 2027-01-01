@@ -222,6 +222,8 @@ class Window:
         self.custom = tk.StringVar(root, value="system,system_ext,product")
         self.session = None
         self.options = []
+        self.layout_file = ""
+        self.variants = {}
 
         self.compressed = tk.BooleanVar(root)
         for v in self.values + [self.slots, self.mode, self.custom, self.compressed]:
@@ -336,6 +338,10 @@ class Window:
             entry.pack(fill="both", expand=True, padx=8, pady=5)
             entry.xview_moveto(1)
             self.controls.extend([browse, entry])
+            if i == 0:
+                self.ota_button = button(form, self.ota_caption(), self.ota_dialog)
+                self.ota_button.pack(fill="x", pady=(4, 0))
+                self.controls.append(self.ota_button)
         label(
             form,
             tr("Output layout   ·   independent ZIPs", "输出槽位   ·   两槽分别打包"),
@@ -464,6 +470,89 @@ class Window:
         if path:
             self.values[i].set(str(Path(path)))
 
+    def ota_caption(self):
+        count = len(self.variants) + bool(self.layout_file)
+        return self.tr("Target OTA settings…", "A · OTA 布局与附包…") + (f"  ({count})" if count else "")
+
+    def ota_dialog(self):
+        from worker.ota_options import TYPES, candidates
+
+        tr = self.tr
+        target = Path(self.values[0].get())
+        if not self.values[0].get() or not (target / "payload.bin").is_file():
+            messagebox.showinfo("OTA", tr("Select A's folder containing payload.bin first.",
+                                          "请先在目标机 A 中选择含 payload.bin 的目录。"), parent=self.root)
+            return
+        try:
+            names = candidates(target)
+        except OSError as exc:
+            messagebox.showerror("OTA", str(exc), parent=self.root)
+            return
+        popup = tk.Toplevel(self.root)
+        popup.title(tr("Target A · Full OTA", "目标机 A · 全量 OTA"))
+        popup.configure(bg=WHITE)
+        popup.transient(self.root)
+        popup.grab_set()
+        body = box(popup)
+        body.pack(padx=20, pady=16, fill="both", expand=True)
+        label(body, tr("Factory partition layout", "原厂分区布局"), 12, INK, True).pack(fill="x")
+        label(body, tr(
+            "Use super.img or super_layout.img from the same model and build. Leave blank to "
+            "look for super_layout.img next to payload.bin.",
+            "请选择同机型、同版本的原厂 super.img 或 super_layout.img。留空时，程序会在 "
+            "payload.bin 同级查找 super_layout.img。",
+        ), 10, MUTED, wraplength=475, justify="left").pack(fill="x", pady=(4, 8))
+        row = box(body, BG)
+        row.pack(fill="x")
+        layout = tk.StringVar(popup, value=self.layout_file)
+
+        def browse_layout():
+            path = filedialog.askopenfilename(
+                parent=popup, initialdir=str(target), title=tr("Select layout", "选择原厂布局"),
+                filetypes=[("Android super", "super.img super_layout.img")],
+            )
+            if path:
+                layout.set(str(Path(path)))
+                entry.xview_moveto(1)
+
+        button(row, tr("Browse", "浏览"), browse_layout).pack(side="right")
+        button(row, tr("Clear", "清除"), lambda: layout.set("")).pack(side="right")
+        entry = ttk.Entry(row, textvariable=layout, state="readonly", width=36)
+        entry.pack(fill="both", expand=True, padx=5, pady=4)
+        entry.xview_moveto(1)
+        label(body, tr("OEM / VGC companions", "OEM / VGC 附包"), 12, INK, True).pack(
+            fill="x", pady=(16, 4))
+        label(body, tr(
+            "Select only known variants from this OTA's oem_zip. If unsure, leave them unselected "
+            "and run analysis. The app cannot detect your device variant.",
+            "仅选择与设备版本一致的 oem_zip 附包。不确定时可留空并先检查兼容性。程序无法判断实机变体。",
+        ), 10, MUTED, wraplength=475, justify="left").pack(fill="x", pady=(0, 6))
+        menus = {}
+        for kind in TYPES:
+            row = box(body)
+            row.pack(fill="x", pady=4)
+            label(row, kind.upper(), 10, INK, True, width=7).pack(side="left")
+            options = [n for n in names if n.startswith(kind + "_")]
+            items = [tr("Unselected", "未选择") if options else tr("No matching ZIP", "未找到对应 ZIP")]
+            items.extend(options)
+            menu = ttk.Combobox(row, values=items, width=42, state="readonly" if options else "disabled")
+            menu.current(items.index(self.variants[kind]) if self.variants.get(kind) in options else 0)
+            menu.pack(fill="x", expand=True, ipady=4)
+            menus[kind] = menu
+
+        def apply():
+            variants = {k: m.get() for k, m in menus.items() if m.current() > 0}
+            if (layout.get(), variants) != (self.layout_file, self.variants):
+                self.layout_file, self.variants = layout.get(), variants
+                self.invalidate("ota")
+            popup.destroy()
+
+        actions = box(body)
+        actions.pack(fill="x", pady=(16, 0))
+        button(actions, tr("Apply", "应用"), apply, True).pack(side="right")
+        button(actions, tr("Cancel", "取消"), popup.destroy).pack(side="right", padx=8)
+        popup.bind("<Escape>", lambda _: popup.destroy())
+
     def choose(self):
         popup = tk.Toplevel(self.root)
         popup.title(self.tr("Custom partitions", "自定义分区"))
@@ -546,7 +635,11 @@ class Window:
             self.session = None
 
     def invalidate(self, name, *_):
-        if any(str(v) == name for v in self.values):
+        if name == str(self.values[0]):
+            self.layout_file, self.variants = "", {}
+        if name == "ota" or name == str(self.values[0]):
+            self.ota_button.configure(text=self.ota_caption())
+        if name == "ota" or any(str(v) == name for v in self.values):
             self.options = []
         self.discard()
         self.report = None
@@ -703,10 +796,10 @@ class Window:
                 (
                     "A",
                     tr("Target hardware", "目标硬件"),
-                    "super.img  /  payload.bin + super_layout.img",
+                    "super.img  /  payload.bin",
                     tr(
-                        "Select a factory image directory or full OTA. OTA builds need matching LP metadata.",
-                        "可选择原厂镜像目录或全量 OTA。用 OTA 构建时需提供匹配的原厂分区布局。",
+                        "For a full OTA, choose a matching factory layout and any required companions in Target OTA settings.",
+                        "选择全量 OTA 后，可在「A · OTA 布局与附包」指定匹配的原厂布局和所需变体。",
                     ),
                 ),
                 (
@@ -814,6 +907,7 @@ class Window:
         self.bar.config(mode="indeterminate")
         self.bar.start(14)
         args = [v.get() for v in self.values] + [self.slots.get()]
+        layout, variants = self.layout_file, self.variants.copy()
         mode, custom, compressed = self.mode.get(), self.custom.get(), self.compressed.get()
         self.status.config(text=self.tr("Checking inputs…", "正在检查输入文件…"))
 
@@ -824,13 +918,15 @@ class Window:
             try:
                 if answers is None:
                     self.discard()
-                    cfg = porter.settings(*args, [mode], custom, compressed)
+                    cfg = porter.settings(*args, [mode], custom, compressed, layout=layout, variants=variants)
                     self.session = porter.Session(cfg)
                     result = self.session.analyze(send)
                     self.messages.put(("report", result))
                 else:
                     result = self.session.build(answers, send)
                     self.messages.put(("done", result))
+            except porter.FirmwareError as ex:
+                self.messages.put(("firmware_error", str(ex)))
             except Exception as ex:  # noqa: BLE001 - marshal all worker failures to the Tk thread
                 self.messages.put(("error", f"{type(ex).__name__}: {ex}"))
 
@@ -880,12 +976,13 @@ class Window:
             if kind == "report":
                 self.report = result
                 self.options = result["options"]
-            elif kind in ("error", "done"):
+            elif kind in ("error", "firmware_error", "done"):
                 self.discard()
                 self.report = None
             self.render()
-            if kind == "error":
-                self.check_later()
+            if kind in ("error", "firmware_error"):
+                if kind == "error":
+                    self.check_later()
                 self.status.config(text=tr("Stopped. Check your inputs.", "已停止，请检查输入。"))
                 messagebox.showerror(tr("Task stopped", "任务已停止"), result[-1600:])
             elif kind == "done":

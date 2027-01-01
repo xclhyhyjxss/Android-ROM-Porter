@@ -90,7 +90,11 @@ def compile_rom(config, report):
 if __name__ == "__main__":
     config = json.loads(Path("request.json").read_text("utf8"))
     if sys.argv[1] == "scan":
-        scan(config)
+        try:
+            scan(config)
+        except ValueError as exc:
+            print("!! " + json.dumps(str(exc), ensure_ascii=False), flush=True)
+            sys.exit(2)
     elif sys.argv[1] == "build":
         compile_rom(config, json.loads(Path("review.json").read_text("utf8")))
     else:

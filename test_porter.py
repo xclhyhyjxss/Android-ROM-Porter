@@ -347,6 +347,42 @@ class Metadata(Workspace):
         with self.assertRaisesRegex(ValueError, "group limits"):
             rom.ota.apply_layout(layout, manifest)
 
+    def test_ota_layout_must_be_static_and_unambiguous(self):
+        from copy import deepcopy
+
+        groups = [dict(name="default", flags=0, max_bytes=0)]
+        groups.extend(dict(name="q_" + slot, flags=0, max_bytes=32768) for slot in "ab")
+        layout = dict(flags=1, groups=groups, block_size=4096, alignment_offset=0,
+                      partitions={"system_a": dict(attr=1, group="q_a", size=8192),
+                                  "system_b": dict(attr=1, group="q_b", size=0)})
+        manifest = dict(snapshot=True, groups={"q": dict(max_bytes=32768, members=["system"])},
+                        partitions={"system": dict(bytes=16384, sha256="cd" * 32)})
+        actual = rom.ota.apply_layout(deepcopy(layout), manifest)
+        self.assertEqual(actual["partitions"]["system_a"]["size"], 16384)
+        for change in (
+            lambda lp: lp["groups"][1].update(flags=1),
+            lambda lp: lp["partitions"]["system_b"].update(size=4096),
+            lambda lp: lp["partitions"]["system_a"].update(group="q_b"),
+            lambda lp: lp["partitions"]["system_b"].update(attr=4),
+            lambda lp: lp.update(flags=0),
+            lambda lp: lp.update(alignment_offset=4096),
+        ):
+            altered = deepcopy(layout)
+            change(altered)
+            with self.assertRaises(ValueError):
+                rom.ota.apply_layout(altered, manifest)
+
+    def test_truncated_or_unknown_sparse_chunks(self):
+        import struct
+
+        magic = 0xED26FF3A
+        head = struct.pack("<I4H4I", magic, 1, 0, 28, 12, 4096, 1, 1, 0)
+        for content in (head[:10], head, head + struct.pack("<2H2I", 0xCAFF, 0, 1, 12)):
+            file = self.root / "super.img"
+            file.write_bytes(content)
+            with self.assertRaises(ValueError):
+                super_lp.parts(file)
+
     def test_vendor_image_directory(self):
         self.write("ofp_version.txt", "1")
         self.write("build.prop", "ro.build.version.sdk=37")
@@ -495,6 +531,20 @@ class Layout(Workspace):
 
 
 class SessionTests(Workspace):
+    def test_optional_ota_settings(self):
+        template = self.write("stock/super.img", "template")
+        variants = {"vgc": "vgc_TEST.zip"}
+        cfg = porter.settings(*self.folders, "a", ["lite"], "", False,
+                              layout=template, variants=variants)
+        variants.clear()
+        self.assertEqual(cfg["variants"], {"vgc": "vgc_TEST.zip"})
+        self.assertEqual(cfg["layout"], str(template.resolve()))
+        for value in ("../oem_X.zip", "vgc_A.zip", "oem_X.exe"):
+            with self.assertRaises(ValueError):
+                porter.settings(*self.folders, "a", ["lite"], "", False, variants={"oem": value})
+        with self.assertRaises(ValueError):
+            porter.settings(*self.folders, "a", ["lite"], "", False, layout=self.root)
+
     def test_inputs(self):
         for values in [
             ("a", "invalid", ""),
@@ -753,6 +803,54 @@ class Installer(Workspace):
 
 
 class Interface(unittest.TestCase):
+    def test_ota_dialog_select_reset_and_cancel(self):
+        import ui
+
+        def children(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from children(child)
+
+        with tempfile.TemporaryDirectory(dir=porter.APP.parent) as temp:
+            target = Path(temp)
+            (target / "payload.bin").touch()
+            (target / "oem_zip").mkdir()
+            for n in ("oem_LOCAL.zip", "vgc_LOCAL.zip", "dyn_LOCAL.zip"):
+                (target / "oem_zip" / n).touch()
+            root = ui.tk.Tk()
+            self.addCleanup(gc.collect)
+            self.addCleanup(root.destroy)
+            app = ui.Window(root, True)
+            app.values[0].set(temp)
+            root.update()
+            app.ota_button.invoke()
+            root.update()
+            popup = next(w for w in root.winfo_children() if isinstance(w, ui.tk.Toplevel))
+            menus = [w for w in children(popup) if isinstance(w, ui.ttk.Combobox)]
+            self.assertEqual(len(menus), 2)
+            for menu in menus:
+                self.assertEqual(menu.current(), 0)
+                self.assertEqual(len(menu["values"]), 2)
+                menu.current(1)
+            buttons = {w["text"]: w for w in children(popup) if isinstance(w, ui.tk.Button)}
+            with patch.object(ui.filedialog, "askopenfilename", return_value=str(target / "super.img")):
+                buttons["浏览"].invoke()
+            app.session = old = Mock()
+            buttons["应用"].invoke()
+            old.close.assert_called_once()
+            self.assertEqual(app.variants, {"oem": "oem_LOCAL.zip", "vgc": "vgc_LOCAL.zip"})
+            self.assertEqual(app.layout_file, str(target / "super.img"))
+            app.toggle()
+            app.ota_button.invoke()
+            root.update()
+            popup = next(w for w in root.winfo_children() if isinstance(w, ui.tk.Toplevel))
+            buttons = {w["text"]: w for w in children(popup) if isinstance(w, ui.tk.Button)}
+            buttons["Clear"].invoke()
+            buttons["Cancel"].invoke()
+            self.assertEqual(app.layout_file, str(target / "super.img"))
+            app.values[0].set("")
+            self.assertFalse(app.variants or app.layout_file)
+
     def test_gui(self):
         try:
             import ui

@@ -291,7 +291,9 @@ def integration():
                                 len(z.namelist()) == 3
                                 and f"port_{slot.lower()}/super.img" in z.namelist()
                             )
-            (root / "raw.img").replace(root / "stock/super.img")
+            (root / "sparse").mkdir()
+            (root / "stock/super.img").rename(root / "sparse/super.img")
+            (root / "raw.img").rename(root / "stock/super.img")
             r = session.analyze()
             assert r["can_build"] and r["inputs"]["target"]["sdk"] == "35"
             session.close()
@@ -306,7 +308,22 @@ def integration():
                 assert not result["can_build"] and any(
                     k == "Layout" and level == "block" for level, k, *_ in result["checks"]
                 )
-                print("PASS full OTA with LP metadata, blocked without metadata")
+                for ref in ("stock/super.img", "sparse/super.img"):
+                    ota.cfg["layout"] = str(root / ref)
+                    result = ota.analyze()
+                    assert result["can_build"], result["checks"]
+                    assert result["inputs"]["target"]["ota"]["layout_supplied"] == "super.img"
+                    assert "lp_metadata.json" in result["inputs"]["target"]["hashes"]
+                    assert (ota._compile() / "port_a_lp.json").is_file()
+                (root / "empty-input").mkdir()
+                ota.cfg["donor"] = str(root / "empty-input")
+                try:
+                    ota.analyze()
+                except porter.FirmwareError as exc:
+                    assert "供体机 B" in str(exc) and "Traceback" not in str(exc)
+                else:
+                    raise AssertionError("Empty donor accepted")
+                print("PASS full OTA with LP prefix, raw or sparse reference, missing layout and invalid B")
             finally:
                 ota.close()
             extended = dict(cfg, target=str(root / "with-extra"), modes=["lite"], slots="a")

@@ -29,14 +29,19 @@ def _read(f, file, out, reference):
         check(12288 <= end <= 128 << 30 and end % 4096 == 0, "raw super size")
         return _layout(f, end, [(0, end, 0)], out, reference)
     f.seek(0)
-    magic, v, _, fh, ch, bs, blocks, n, _ = unpack("<I4H4I", f.read(28))
+    header = f.read(28)
+    check(len(header) == 28, "稀疏镜像头不完整 / Truncated sparse header")
+    magic, v, _, fh, ch, bs, blocks, n, _ = unpack("<I4H4I", header)
     check(n <= 2_000_000 and blocks * bs <= 128 << 30, "oversized sparse image")
     check((magic, v, fh, ch, bs) == (0xED26FF3A, 1, 28, 12, 4096), "sparse header")
     end = 0
     chunks = []
     for i in range(n):
-        kind, _, count, size = unpack("<2H2I", f.read(12))
+        chunk = f.read(12)
+        check(len(chunk) == 12, f"稀疏镜像数据块不完整 / Truncated sparse chunk {i}")
+        kind, _, count, size = unpack("<2H2I", chunk)
         length = count * bs
+        check(kind in (0xCAC1, 0xCAC2, 0xCAC3, 0xCAC4), f"Unknown sparse chunk {i}")
         check(size == 12 + {0xCAC1: length, 0xCAC2: 4, 0xCAC3: 0, 0xCAC4: 4}[kind], "bad chunk")
         if kind == 0xCAC4:
             check(count == 0, "CRC chunk")
@@ -117,7 +122,11 @@ def _layout(f, end, chunks, out, reference, prefix=False):
         {"name": name(n), "flags": flags, "max_bytes": limit}
         for n, flags, limit in table(2, "<36sIQ")
     ]
-    ((first, align, off, total, disk, _flags),) = table(3, "<QIIQ36sI")
+    check(groups and len(groups) == len({g["name"].lower() for g in groups}),
+          "Missing or duplicate LP group")
+    devices = table(3, "<QIIQ36sI")
+    check(len(devices) == 1, "Expected one physical super device")
+    first, align, off, total, disk, _flags = devices[0]
     if prefix:
         check(12288 + slots * cap * 2 <= end <= first * 512 <= total <= 128 << 30,
               "Invalid LP metadata prefix or physical size")
@@ -138,15 +147,19 @@ def _layout(f, end, chunks, out, reference, prefix=False):
         "groups": groups,
         "partitions": {},
     }
-    check(align > 0 and first * 512 >= 12288 + slots * cap * 2, "device size or alignment")
+    check(align > 0 and 12288 + slots * cap * 2 <= first * 512 <= end, "device size or alignment")
     spans = []
+    names = set()
     for lab, attr, start, count, grp in table(0, "<36s4I"):
         label = name(lab)
-        check(label not in info["partitions"] and start + count <= len(ext), "partition index")
+        check(label.lower() not in names and start + count <= len(ext) and grp < len(groups),
+              "Duplicate partition or invalid LP index: " + label)
+        names.add(label.lower())
         ranges = []
         for sectors, kind, sector, src in ext[start : start + count]:
             check(
-                kind == src == 0 and first <= sector and (sector + sectors) * 512 <= end, "extent"
+                kind == src == 0 and sectors > 0 and first <= sector and
+                (sector + sectors) * 512 <= end, "extent"
             )
             ranges.append([sector * 512, sectors * 512])
             spans.append((sector, sector + sectors))
