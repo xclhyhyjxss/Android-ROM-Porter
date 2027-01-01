@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import ota
+import supplements
 from super_lp import BIN, REPORT, ROOT, STOCK, check, metadata_prefix, parts
 
 FRAMEWORK = ("system", "product", "system_ext")
@@ -142,12 +143,18 @@ def read_layout(info):
     return active
 
 
-def read_rom(root, role):
+def read_rom(root, role, variants=None):
     label = "目标机 A / Target" if role == "target" else "供体机 B / Donor"
     try:
         folder, name = location(root)
     except ValueError as exc:
         raise ValueError(f"{label} · {root} · {exc}") from exc
+    if variants:
+        check(role == "target" and name == "payload.bin",
+              "只有目标 A 全量 OTA 可选附包 / Companions require a full target OTA")
+        supplements.validate_selection(variants)
+        check(set(variants.values()) <= set(supplements.candidates(folder)),
+              "请重新选择目标 A 的附包 / Companion not found under target oem_zip")
     parent = ROOT / role
     parent.mkdir()
     out = parent / "images"
@@ -190,9 +197,9 @@ def read_rom(root, role):
         add(src)
         info = parts(src, out)
         active = read_layout(info)
-        for stem, label in active.items():
-            if stem != label:
-                (out / (label + ".img")).rename(out / (stem + ".img"))
+        for stem, part_name in active.items():
+            if stem != part_name:
+                (out / (part_name + ".img")).rename(out / (stem + ".img"))
         kind = "super"
     elif name == "payload.bin":
         src = folder / name
@@ -203,7 +210,9 @@ def read_rom(root, role):
         dynamic = {n for g in manifest["groups"].values() for n in g["members"]}
         wanted = set(FRAMEWORK) | {"odm", "vendor", "vendor_dlkm", "boot", "vbmeta_system"}
         if role == "target":
-            check(not dynamic.intersection(DATA | set(BASE)), "Reserved partition in OTA group")
+            check(not {n.lower() for n in dynamic}.intersection(
+                DATA | set(BASE) | {"vbmeta_oem", "vbmeta_vgc", "super"}
+            ), "Reserved partition in OTA group")
             wanted.update(dynamic, BASE)
         selected = sorted(wanted.intersection(entries))
         check("system" in selected, f"{label} · 全量 OTA 缺少 system / No system partition")
@@ -221,19 +230,25 @@ def read_rom(root, role):
             if role == "target" and n in BASE:
                 os.link(path, STOCK / path.name)
         if role == "target":
-            extras = folder / "oem_zip"
-            if extras.is_dir() and extras.resolve().parent == folder.resolve():
-                manifest["supplemental"] = sorted(
-                    f.name for f in extras.glob("*.zip") if f.name.lower().startswith(("oem_", "vgc_"))
-                )
-        (parent / "ota.json").write_text(json.dumps(manifest), encoding="utf8")
+            manifest["supplemental"] = supplements.candidates(folder)
+            if variants:
+                step("target / 核对 OEM/VGC 附包及 AVB / verifying selected companions")
+                supplements.stage(folder, variants, manifest, out, inputs)
+                dynamic.update(variants)
         template = folder / "super_layout.img"
         if role == "target" and template.exists():
             add(template)
-            info = ota.apply_layout(metadata_prefix(template), manifest)
+            layout = metadata_prefix(template)
             check(inputs[template.name] == digest(template), "LP metadata changed")
-            original = {n: entries[n]["bytes"] for n in dynamic}
-            check(capacity(info, original, "a")[0], "OTA exceeds target super capacity")
+            manifest["layout_supplied"] = True
+            import sign
+
+            waiting = not variants and (STOCK / "vbmeta.img").exists() and sign.companion_chains()
+            if not waiting and not manifest.get("group_conflicts"):
+                info = ota.apply_layout(layout, manifest)
+                original = {n: manifest["partitions"][n]["bytes"] for n in dynamic}
+                check(capacity(info, original, "a")[0], "OTA exceeds target super capacity")
+        (parent / "ota.json").write_text(json.dumps(manifest), encoding="utf8")
         kind = "payload"
     else:
         suffix = name[len("system") : -4]
@@ -453,7 +468,8 @@ def prepare(config):
     (ROOT / "09_logs").mkdir(exist_ok=True)
     data = {}
     for role in ("target", "donor"):
-        kind, layout, hashes = read_rom(Path(config[role]), role)
+        variants = config.get("variants") if role == "target" else None
+        kind, layout, hashes = read_rom(Path(config[role]), role, variants)
         step(role + " / reading build.prop, VINTF, SELinux")
         obj = collect(role)
         obj.update(kind=kind, hashes=hashes)
@@ -689,6 +705,9 @@ def evaluate(config):
             )
             if not fits and "product" not in plan:
                 add("block", "Capacity", "Insufficient super capacity", "目标 super 容量不足")
+    elif a["kind"] == "payload" and a["ota"].get("layout_supplied"):
+        add("block", "Layout", "Resolve companion requirements before applying LP metadata.",
+            "已读取原厂布局，请先核实附包和分组限制。")
     elif a["kind"] == "payload":
         add("block", "Layout",
             "Target OTA needs a matching raw LP metadata prefix (super_layout.img) beside payload.bin.",
@@ -704,18 +723,29 @@ def evaluate(config):
     missing_boot = [n for n in required if not (STOCK / (n + ".img")).is_file()]
     if missing_boot:
         add("block", "Boot set", "Missing target / 缺少目标文件 " + ", ".join(missing_boot))
-    elif a["kind"] == "payload" and not layout:
+    elif a["kind"] == "payload":
         try:
             import sign
 
-            linked = {getattr(d, "partition_name", "") for d in sign.parse(STOCK / "vbmeta.img")[2]}
-            extra = sorted(linked.intersection({"vbmeta_oem", "vbmeta_vgc"}))
-            if extra:
-                names = ", ".join(extra)
+            links = sign.companion_chains()
+            selected = a["ota"].get("selected", {})
+            if links and set(links) != set(selected):
+                names = ", ".join("vbmeta_" + k for k in sorted(links))
                 count = len(a["ota"].get("supplemental", []))
                 add("block", "AVB",
-                    f"Additional stock chains required: {names}. Found {count} OEM/VGC archives. No variant selected.",
-                    f"目标 A 还依赖 {names}。找到 {count} 个 OEM/VGC 附包，当前版本未合并这些变体。")
+                    f"Required: {names}. Found {count} archives. Select matching OEM/VGC variants.",
+                    f"目标 A 还依赖 {names}。找到 {count} 个附包，请按设备版本选择 OEM/VGC。")
+            if selected:
+                files = ", ".join(f"{v['file']} ({v['variant']})" for v in selected.values())
+                add("pass", "AVB", "Verified stock companions: " + files, "附包验签通过：" + files)
+                for issue in a["ota"].get("group_conflicts", []):
+                    detail = f"{issue['kind']} / {issue['group']} · {issue['main']:,} ≠ {issue['extra']:,}"
+                    add("block", "Layout", f"Main and companion limits differ (bytes): {detail}. Not merged.",
+                        f"主包与附包分组上限不同（字节），未合并。{detail}")
+                add("block" if "full" in config["modes"] else "warn", "OEM/VGC",
+                    "Only offline lite/custom output. Stock companion vbmeta is used for verification only. "
+                    "The installed device variant is unknown.",
+                    "仅支持离线精简或自定义输出。附包 vbmeta 仅用于验签，未核实设备实际变体。")
         except Exception as exc:
             add("block", "AVB", str(exc))
     if not missing_boot and layout:

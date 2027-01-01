@@ -13,7 +13,6 @@ import avbtool as av
 B = ROOT / "07_build"
 S = B / "signed"
 KEY = ROOT / "07_build/key.pem"
-os.environ["TEMP"] = os.environ["TMP"] = str(B)
 A = av.Avb()
 
 
@@ -27,6 +26,45 @@ def pubkey(file):
         offset = footer.vbmeta_offset if footer else 0
         f.seek(offset + 256 + h.authentication_data_block_size + h.public_key_offset)
         return f.read(h.public_key_size)
+
+
+def companion_chains():
+    """Read only supported, signed stock links. The device trust anchor is unknown."""
+    file = STOCK / "vbmeta.img"
+    check(file.is_file() and file.stat().st_size <= 4 << 20, "Invalid target vbmeta")
+    footer, h, descs = parse(file)
+    links = {}
+    for item in descs:
+        name = getattr(item, "partition_name", "")
+        if name in ("vbmeta_oem", "vbmeta_vgc"):
+            kind = name.removeprefix("vbmeta_")
+            check(kind not in links and isinstance(item, av.AvbChainPartitionDescriptor)
+                  and item.public_key, "Invalid stock AVB chain: " + name)
+            links[kind] = item.public_key
+    if links:
+        check(not footer and h.flags == 0 and h.algorithm_type != 0
+              and av.verify_vbmeta_signature(h, file.read_bytes()),
+              "目标 A 主签名校验失败 / Invalid target vbmeta signature")
+    return links
+
+
+def verify_companion(kind, folder):
+    keys = companion_chains()
+    check(kind in keys, "Unexpected companion: " + kind)
+    file = folder / ("vbmeta_" + kind + ".img")
+    check(file.stat().st_size <= 4 << 20, "Oversized companion vbmeta")
+    footer, h, items = parse(file)
+    trees = [d for d in items if not isinstance(d, av.AvbPropertyDescriptor)]
+    check(not footer and h.flags == 0 and h.algorithm_type != 0
+          and pubkey(file) == keys[kind] and len(trees) == 1
+          and isinstance(trees[0], av.AvbHashtreeDescriptor)
+          and trees[0].partition_name == kind and trees[0].root_digest,
+          "附包 AVB 链不匹配 / Unsupported companion AVB chain: " + kind)
+    result = sp.run(
+        [sys.executable, "-B", str(ROOT / "bin/avbtool.py"), "verify_image", "--image", file.name],
+        cwd=folder, stdout=sp.PIPE, stderr=sp.STDOUT, encoding="utf8", errors="replace",
+    )
+    check(result.returncode == 0, "附包验签失败 / Companion AVB: " + result.stdout[-500:])
 
 
 def cmd(*args):
@@ -78,6 +116,7 @@ def validate_inputs(names):
     from inspect_rom import BASE, FRAMEWORK
 
     descriptors = {}
+    companions = companion_chains()
     for level in ("vbmeta", "vbmeta_system"):
         _, header, items = parse(STOCK / (level + ".img"))
         check(
@@ -88,6 +127,14 @@ def validate_inputs(names):
         for desc in items:
             part = getattr(desc, "partition_name", "")
             if not part:
+                continue
+            if part in ("vbmeta_oem", "vbmeta_vgc"):
+                kind = part.removeprefix("vbmeta_")
+                check(level == "vbmeta" and kind in names and kind in companions
+                      and (STOCK / (part + ".img")).is_file(),
+                      "需要对应的原厂附包 / Missing stock companion: " + part)
+                check(companions[kind] == pubkey(STOCK / (part + ".img")),
+                      "Stock companion key mismatch: " + part)
                 continue
             check(part in names or part in BASE, "Unknown AVB dependency: " + part)
             if part not in names:
@@ -147,6 +194,7 @@ def main(plan):
 
     validate_inputs(list(plan))
     S.mkdir(parents=True, exist_ok=False)
+    os.environ["TEMP"] = os.environ["TMP"] = str(B)
     sp.run(
         [
             "openssl",
@@ -162,6 +210,10 @@ def main(plan):
         stderr=sp.DEVNULL,
     )
     pub = av.RSAPublicKey(str(KEY)).encode()
+    for kind in companion_chains():
+        check(plan[kind]["source"] == "target", "Use only the stock companion")
+        f = STOCK / ("vbmeta_" + kind + ".img")
+        install(f, S / f.name)
     for n in BASE:
         f = STOCK / (n + ".img")
         if n not in ("vbmeta", "vbmeta_system") and f.is_file():

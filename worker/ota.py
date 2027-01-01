@@ -10,6 +10,7 @@ from super_lp import check
 
 
 def fields(data):
+    check(isinstance(data, bytes), "Invalid OTA message")
     pos = 0
 
     def integer():
@@ -39,13 +40,38 @@ def fields(data):
 
 
 def name(raw):
+    check(isinstance(raw, bytes), "Invalid OTA partition name")
     text = raw.decode("ascii")
     check(re.fullmatch("[a-zA-Z0-9_-]{1,64}", text) and not Path(text).is_reserved(),
           "Invalid OTA partition name")
     return text
 
 
-def manifest(path, digest):
+def properties(data):
+    values = {}
+    for line in data.decode("utf-8-sig").splitlines():
+        if "=" in line and not line.startswith("#"):
+            key, value = line.split("=", 1)
+            check(key not in values, "Duplicate OTA property: " + key)
+            values[key] = value
+    return values
+
+
+def _replacement(ops, info, offset):
+    """The supported OEM/VGC packages contain one complete raw replacement per image."""
+    check(len(ops) == 1, "Expected one complete companion image")
+    fields_list = list(fields(ops[0]))
+    op = dict(fields_list)
+    check(len(op) == len(fields_list) and set(op) == {1, 2, 3, 6, 8}
+          and op[1] == 0 and op[2] == offset and op[3] == info[1] and op[8] == info[2],
+          "Unsupported companion operation / 附包必须是完整替换镜像")
+    extent = list(fields(op[6]))
+    check(len(extent) == 2 and info[1] % 4096 == 0
+          and dict(extent) == {1: 0, 2: info[1] // 4096}, "Invalid companion extent")
+
+
+def manifest(path, digest, *, companion=None):
+    check(companion in (None, "oem", "vgc"), "Invalid OTA companion type")
     with path.open("rb") as f:
         header = f.read(24)
         check(len(header) == 24, "Truncated payload.bin")
@@ -55,9 +81,10 @@ def manifest(path, digest):
     size = path.stat().st_size
     check(len(data) == length and 24 + length + sig_size <= size, "Truncated OTA metadata")
     props = path.with_name("payload_properties.txt")
+    check(not companion or props.is_file(), "Missing companion payload properties")
     if props.exists():
         check(not props.is_symlink() and props.stat().st_size < 65536, "Invalid payload properties")
-        values = dict(line.split("=", 1) for line in props.read_text("utf-8-sig").splitlines() if "=" in line)
+        values = properties(props.read_bytes())
         for k, raw in (("FILE_HASH", bytes.fromhex(digest)),
                        ("METADATA_HASH", hashlib.sha256(header + data).digest())):
             check(values.get(k) == base64.b64encode(raw).decode(), "OTA 校验失败 / mismatch: " + k)
@@ -65,17 +92,35 @@ def manifest(path, digest):
               int(values.get("METADATA_SIZE", -1)) == 24 + length, "OTA 文件长度不符 / size mismatch")
     partitions, groups = {}, {}
     snapshot = False
+    header_fields = {}
+    data_offset = 24 + length + sig_size
+    offset = 0
     for k, value in fields(data):
-        if k in (12, 16):
-            check(value == 0, "不支持增量或局部 OTA / Full OTA required")
+        if k in (3, 12, 16):
+            check(k not in header_fields and isinstance(value, int), "Invalid OTA header field")
+            header_fields[k] = value
+            if k in (12, 16) and not companion:
+                check(value == 0, "不支持增量或局部 OTA / Full OTA required")
         elif k == 13:
-            part = {i: v for i, v in fields(value) if i in (1, 6, 7)}
+            part, ops = {}, []
+            for i, v in fields(value):
+                if i in (1, 6, 7):
+                    check(i not in part, "Duplicate OTA partition field")
+                    part[i] = v
+                elif companion and i == 8:
+                    ops.append(v)
             check(6 not in part and 1 in part and 7 in part, "Full OTA partition info required")
             n = name(part[1])
-            info = dict(fields(part[7]))
-            check(n not in partitions and 0 < info.get(1, 0) <= 128 << 30 and
-                  len(info.get(2, b"")) == 32, "Invalid OTA partition: " + n)
+            details = list(fields(part[7]))
+            info = dict(details)
+            check(n not in partitions and len(details) == len(info) and isinstance(info.get(1), int)
+                  and 0 < info[1] <= 128 << 30 and isinstance(info.get(2), bytes)
+                  and len(info[2]) == 32, "Invalid OTA partition: " + n)
             partitions[n] = dict(bytes=info[1], sha256=info[2].hex())
+            if companion:
+                _replacement(ops, info, offset)
+                partitions[n]["offset"] = data_offset + offset
+                offset += info[1]
         elif k == 15:
             for field, entry in fields(value):
                 if field == 2:
@@ -83,11 +128,18 @@ def manifest(path, digest):
                 if field != 1:
                     continue
                 group = list(fields(entry))
-                g = name(dict(group)[1])
+                g = name(dict(group).get(1))
                 check(g not in groups, "Duplicate OTA partition group")
                 groups[g] = dict(max_bytes=dict(group).get(2, 0),
                                  members=[name(v) for i, v in group if i == 3])
     members = [n for g in groups.values() for n in g["members"]]
+    if companion:
+        check(header_fields.get(3, 4096) == 4096 and header_fields.get(12) == 9
+              and header_fields.get(16) == 1 and data_offset + offset <= size
+              and set(partitions) == {companion, "vbmeta_" + companion}
+              and members == [companion] and len(groups) == 1,
+              "Invalid OEM/VGC companion payload")
+    check(partitions, "OTA has no partitions")
     check(len(members) == len(set(members)) and set(members) <= partitions.keys(),
           "Invalid OTA dynamic partitions")
     check(len(set(n.lower() for n in partitions)) == len(partitions), "Ambiguous OTA partition names")

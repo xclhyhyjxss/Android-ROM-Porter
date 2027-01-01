@@ -1,6 +1,8 @@
 """Opt-in offline integration test. Creates tiny artificial Android images, never a phone."""
 
+import base64
 import hashlib
+import io
 import json
 import struct
 import os
@@ -13,8 +15,8 @@ from pathlib import Path
 import porter
 
 
-def full_ota(root):
-    """Generate the minimal A/B full payload from our artificial stock partitions."""
+def payload_bundle(images, members, partial=False, limit=30000000):
+    """Generate a minimal A/B full OTA or a paired REPLACE-only OEM payload."""
     def varint(value):
         if value < 128:
             return bytes([value])
@@ -26,23 +28,63 @@ def full_ota(root):
         return varint(key * 8 + 2) + varint(len(value)) + value
 
     payload = bytearray()
-    manifest = field(3, 4096) + field(12, 0)
-    for n in ("system", "vendor", "boot", "vbmeta_system", "vbmeta"):
-        folder = root if n in ("system", "vendor") else root / "stock"
-        data = (folder / (n + ".img")).read_bytes()
+    manifest = field(3, 4096) + field(12, 9 if partial else 0) + field(16, int(partial))
+    for n, path in images.items():
+        data = path.read_bytes()
         digest = hashlib.sha256(data).digest()
         info = field(1, len(data)) + field(2, digest)
         ext = field(1, 0) + field(2, len(data) // 4096)
         op = field(1, 0) + field(2, len(payload)) + field(3, len(data)) + field(6, ext) + field(8, digest)
         manifest += field(13, field(1, n.encode()) + field(7, info) + field(8, op))
         payload.extend(data)
-    group = field(1, b"test") + field(2, 30000000) + field(3, b"system") + field(3, b"vendor")
+    group = field(1, b"test") + field(2, limit) + b"".join(field(3, n.encode()) for n in members)
     manifest += field(15, field(1, group) + field(2, 1))
-    ota = root / "ota"
+    header = struct.pack(">4sQQI", b"CrAU", 2, len(manifest), 0) + manifest
+    raw = header + payload
+    props = b""
+    for name, data in (("FILE", raw), ("METADATA", header)):
+        digest = base64.b64encode(hashlib.sha256(data).digest()).decode()
+        props += f"{name}_HASH={digest}\n{name}_SIZE={len(data)}\n".encode()
+    return {"payload.bin": raw, "payload_properties.txt": props}
+
+
+def full_ota(root, directory="ota", vbmeta=None):
+    ota = root / directory
     ota.mkdir()
-    (ota / "payload.bin").write_bytes(struct.pack(">4sQQI", b"CrAU", 2, len(manifest), 0) + manifest + payload)
+    images = {n: (root if n in ("system", "vendor") else root / "stock") / (n + ".img")
+              for n in ("system", "vendor", "boot", "vbmeta_system", "vbmeta")}
+    if vbmeta:
+        images["vbmeta"] = vbmeta
+    for name, data in payload_bundle(images, ["system", "vendor"]).items():
+        (ota / name).write_bytes(data)
     with (root / "raw.img").open("rb") as f:
         (ota / "super_layout.img").write_bytes(f.read(12288 + 65536 * 6))
+
+
+def add_companion(root, limit=30000000):
+    folder = root / "with-extra"
+    metadata = "META-INF/com/android/metadata"
+    common = b"hardware-device=TEST\nota-type=AB\navb_pk_hash=test\nanti-rollback-level=1\n"
+    image = root / "oem.img"
+    payload = payload_bundle({"oem": image, "vbmeta_oem": root / "vbmeta_oem.img"},
+                             ["oem"], partial=True, limit=limit)
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        for name, content in payload.items():
+            z.writestr(name, content)
+        z.writestr(metadata, common + b"package-type=full,oem\n")
+        z.writestr("oem.prop", b"ro.vivo.default.oem.name=LOCAL_TEST\n")
+    inventory = ""
+    for name, content in {
+        metadata: common + b"package-type=full\nvota-oem=LOCAL_TEST\n",
+        "oem_zip/oem_TEST.zip": data.getvalue(),
+        "payload_properties.txt": (folder / "payload_properties.txt").read_bytes(),
+    }.items():
+        (folder / name).parent.mkdir(exist_ok=True, parents=True)
+        (folder / name).write_bytes(content)
+        digest = base64.b64encode(hashlib.sha256(content).digest()).decode()
+        inventory += f"Name: {name}\nSHA-256-Digest: {digest}\n\n"
+    (folder / "META-INF/MANIFEST.MF").write_text(inventory, encoding="utf8")
 
 
 def integration():
@@ -177,6 +219,26 @@ def integration():
         cmd(tools / "lpmake.exe", *args, "--output", "stock/super.img")
         cmd(tools / "lpmake.exe", *[v for v in args if v != "--sparse"], "--output", "raw.img")
         full_ota(root)
+        (root / "oem").mkdir()
+        (root / "oem/local").write_text("companion test")
+        image("oem")
+        av("make_vbmeta_image", *opts, "--output", "vbmeta_oem.img",
+           "--include_descriptors_from_image", "oem.img")
+        av("make_vbmeta_image", *opts, "--output", "vbmeta_extended.img",
+           "--chain_partition", "vbmeta_system:1:test.pub",
+           "--chain_partition", "vbmeta_oem:2:test.pub",
+           "--include_descriptors_from_image", "stock/boot.img",
+           "--include_descriptors_from_image", "vendor.img")
+        extra_args = [
+            "--partition", f"oem_a:readonly:{(root / 'oem.img').stat().st_size}:test_a",
+            "--image", "oem_a=oem.img", "--partition", "oem_b:readonly:0:test_b",
+        ]
+        (root / "raw.img").rename(root / "first.img")
+        cmd(tools / "lpmake.exe", *[v for v in args if v != "--sparse"],
+            *extra_args, "--output", "raw.img")
+        full_ota(root, "with-extra", root / "vbmeta_extended.img")
+        (root / "first.img").replace(root / "raw.img")
+        add_companion(root)
         (root / "system.img").unlink()
         system("other_test", 35)
         (root / "system.img").rename(root / "other/system.img")
@@ -247,6 +309,39 @@ def integration():
                 print("PASS full OTA with LP metadata, blocked without metadata")
             finally:
                 ota.close()
+            extended = dict(cfg, target=str(root / "with-extra"), modes=["lite"], slots="a")
+            supplement = porter.Session(extended)
+            try:
+                r = supplement.analyze()
+                assert not r["can_build"] and any("vbmeta_oem" in v[2] for v in r["checks"])
+                supplement.cfg["variants"] = {"oem": "oem_TEST.zip"}
+                r = supplement.analyze()
+                assert r["can_build"] and r["plan"]["oem"]["source"] == "target", r["checks"]
+                assert "vbmeta_oem" not in r["options"]
+                result = supplement._compile()
+                readback = json.loads((result / "port_a_lp.json").read_text())
+                assert readback["partitions"]["oem_a"]["sha256"] == porter.sha(root / "oem.img")
+                supplement.cfg["modes"] = ["full"]
+                r = supplement.analyze()
+                assert not r["can_build"] and any(k == "OEM/VGC" for _, k, *_ in r["checks"])
+                supplement.cfg["modes"] = ["lite"]
+                add_companion(root, 28000000)
+                r = supplement.analyze()
+                assert not r["can_build"] and r["inputs"]["target"]["ota"]["group_conflicts"]
+                assert not r["plan"]
+                # Even a fresh inventory and matching payload hashes cannot replace stock AVB.
+                with (root / "oem.img").open("r+b") as f:
+                    f.write(b"tampered")
+                add_companion(root)
+                try:
+                    supplement.analyze()
+                except RuntimeError as exc:
+                    assert "Companion AVB" in str(exc), str(exc)
+                else:
+                    raise AssertionError("Altered OEM tree was accepted")
+                print("PASS paired OEM chain, stock hash readback, missing selection, full and group blocks")
+            finally:
+                supplement.close()
             system("other_test", 34)
             (root / "system.img").replace(root / "other/system.img")
             r = session.analyze()

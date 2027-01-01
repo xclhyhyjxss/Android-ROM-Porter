@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -252,6 +253,85 @@ class ToolTests(Workspace):
 
 
 class Metadata(Workspace):
+    def test_companion_reader_rejects_delta_and_wrong_partition(self):
+        from test_fixture import payload_bundle
+
+        image = self.write("raw.img", "x" * 4096)
+        images = {"oem": image, "vbmeta_oem": image}
+        bundle = payload_bundle(images, ["oem"], partial=True)
+        for n, data in bundle.items():
+            (self.root / n).write_bytes(data)
+        path = self.root / "payload.bin"
+        digest = porter.sha(path)
+        self.assertIn("oem", rom.ota.manifest(path, digest, companion="oem")["partitions"])
+        for kind in ("vgc", None):
+            with self.assertRaises(ValueError):
+                rom.ota.manifest(path, digest, companion=kind)
+        with self.assertRaisesRegex(ValueError, "operation"):
+            rom.ota._replacement([b"\x08\x04"], {1: 4096}, 0)
+        with self.assertRaisesRegex(ValueError, "FILE_HASH"):
+            rom.ota.manifest(path, "00" * 32, companion="oem")
+
+    def test_companion_selection_stays_in_ota(self):
+        import supplements
+
+        self.write("oem_zip/oem_A.zip", "placeholder")
+        self.write("oem_zip/vgc_B.zip", "placeholder")
+        self.write("oem_zip/dyn_C.zip", "placeholder")
+        self.write("oem_zip/oem_BAD.zip/other", "placeholder")
+        self.assertEqual(supplements.candidates(self.root), ["oem_A.zip", "vgc_B.zip"])
+        for selection in ({"oem": "../oem_A.zip"}, {"vgc": "oem_A.zip"}, {"dyn": "dyn_C.zip"}):
+            with self.subTest(selection=selection), self.assertRaises(ValueError):
+                supplements.validate_selection(selection)
+
+    def test_companion_integrity_and_version(self):
+        import base64
+        import supplements
+
+        payload = b"payload"
+        mf = b"Name: oem_zip/oem_A.zip\r\nSHA1-Digest: " + base64.b64encode(
+            hashlib.sha1(payload).digest()
+        )
+        supplements.verify_member(mf, "oem_zip/oem_A.zip", payload)
+        for data, body in ((mf, b"edited"), (mf + b"\r\n\r\n" + mf, payload), (b"", payload)):
+            with self.assertRaises(ValueError):
+                supplements.verify_member(data, "oem_zip/oem_A.zip", body)
+        main = {"post-version": "TEST_W10.V000L1"}
+        prop = {"ro.vgc.system.product.version": "TEST_W10", "ro.vgc.product.version": "V000L1"}
+        supplements.check_variant("vgc", main, prop)
+        prop["ro.vgc.product.version"] = "V1901L1"
+        with self.assertRaisesRegex(ValueError, "V1901L1"):
+            supplements.check_variant("vgc", main, prop)
+
+    def test_companion_rejects_ambiguous_or_oversize_entry(self):
+        import supplements
+
+        path = self.root / "test.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("payload.bin", b"data")
+            z.writestr("PAYLOAD.BIN", b"other")
+            z.writestr("oem.prop", b"1234")
+        with zipfile.ZipFile(path) as z:
+            self.assertEqual(supplements.member(z, "oem.prop", 4), b"1234")
+            for n, limit in (("missing", 10), ("oem.prop", 3), ("payload.bin", 10)):
+                with self.assertRaises(ValueError):
+                    supplements.member(z, n, limit)
+
+    def test_companion_group_must_match(self):
+        import supplements
+
+        main = dict(snapshot=True, partitions={"system": {}},
+                    groups={"q": dict(max_bytes=8192, members=["system"])})
+        extra = dict(snapshot=True, partitions={"oem": {}, "vbmeta_oem": {}},
+                     groups={"q": dict(max_bytes=4096, members=["oem"])})
+        with self.assertRaises(ValueError):
+            supplements.merge(main, extra, "oem")
+        extra["groups"]["q"]["max_bytes"] = 8192
+        supplements.merge(main, extra, "oem")
+        self.assertEqual(main["groups"]["q"]["members"], ["system", "oem"])
+        with self.assertRaises(ValueError):
+            supplements.merge(main, extra, "oem")
+
     def test_partial_and_truncated_payloads(self):
         import struct
 
